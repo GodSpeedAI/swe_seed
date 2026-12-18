@@ -1,14 +1,12 @@
 name: Native candidate
 
-# Candidate builds only: builds, smoke-tests and packages native binaries on
-# native runners and uploads them as workflow artifacts with SHA256SUMS.
-# Never publishes to crates.io or creates a GitHub Release.
+# Builds, smoke-tests and packages native binaries on native runners and uploads
+# them as workflow artifacts with SHA256SUMS. It publishes nothing itself:
+# release.yml calls it and attaches exactly these artifacts to a GitHub Release.
 
 on:
   pull_request:
-  push:
-    branches:
-      - "feat/**"
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -16,7 +14,8 @@ permissions:
 
 concurrency:
   group: native-candidate-${{ github.ref }}
-  cancel-in-progress: true
+  # A later push must not cancel the build of a release.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
