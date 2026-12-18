@@ -7,6 +7,11 @@ name: Native candidate
 on:
   pull_request:
   workflow_call:
+    inputs:
+      ref:
+        description: The commit to build
+        type: string
+        required: true
   workflow_dispatch:
 
 permissions:
@@ -47,6 +52,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
