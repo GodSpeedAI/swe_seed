@@ -11,5 +11,7 @@ justfile
 tests/fixtures/
 .target/
 reference/
+# Written by release-please.
+CHANGELOG.md
 # Byte-identical copies of harness route/skill/playbook cards; do not reformat.
 crates/swe-seed-core/resources/harness/

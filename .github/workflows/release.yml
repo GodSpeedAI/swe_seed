@@ -1,0 +1,80 @@
+name: Release
+
+# release-please keeps a release PR open. Merging it tags the version, and the
+# native packages built from that same commit are attached to the GitHub Release.
+# Nothing is published to crates.io.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    outputs:
+      created: ${{ steps.release.outputs.release_created }}
+      tag: ${{ steps.release.outputs.tag_name }}
+      version: ${{ steps.release.outputs.version }}
+      sha: ${{ steps.release.outputs.sha }}
+    steps:
+      - id: release
+        uses: googleapis/release-please-action@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          config-file: .github/release-please-config.json
+          manifest-file: .github/release-please-manifest.json
+
+  packages:
+    needs: release-please
+    if: needs.release-please.outputs.created == 'true'
+    uses: ./.github/workflows/native-candidate.yml
+    permissions:
+      contents: read
+
+  publish:
+    needs: [release-please, packages]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.release-please.outputs.tag }}
+      VERSION: ${{ needs.release-please.outputs.version }}
+      RELEASE_SHA: ${{ needs.release-please.outputs.sha }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: dist
+
+      - name: Check the packages belong to this release
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          # The packages were built from this run's commit, so it must be the released one.
+          test "$RELEASE_SHA" = "$GITHUB_SHA"
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin; do
+            test -s "swe-seed-${VERSION}-${target}.tar.gz"
+          done
+          test -s "swe-seed-${VERSION}-x86_64-pc-windows-msvc.zip"
+          test -s "swe-seed_${VERSION}_amd64.deb"
+          test -s "swe-seed_${VERSION}_arm64.deb"
+          sha256sum --check --strict SHA256SUMS
+
+      - name: Attach to the release
+        run: gh release upload "$TAG" dist/* --clobber
