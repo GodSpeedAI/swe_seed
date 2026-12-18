@@ -40,6 +40,9 @@ jobs:
     needs: release-please
     if: needs.release-please.outputs.created == 'true'
     uses: ./.github/workflows/native-candidate.yml
+    with:
+      # The released commit, which is not this run's commit when an earlier run failed to create the release.
+      ref: ${{ needs.release-please.outputs.sha }}
     permissions:
       contents: read
 
@@ -52,7 +55,6 @@ jobs:
     env:
       TAG: ${{ needs.release-please.outputs.tag }}
       VERSION: ${{ needs.release-please.outputs.version }}
-      RELEASE_SHA: ${{ needs.release-please.outputs.sha }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
@@ -62,12 +64,10 @@ jobs:
           merge-multiple: true
           path: dist
 
-      - name: Check the packages belong to this release
+      - name: Check every package of this version is present
         working-directory: dist
         run: |
           set -euo pipefail
-          # The packages were built from this run's commit, so it must be the released one.
-          test "$RELEASE_SHA" = "$GITHUB_SHA"
           for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin; do
             test -s "swe-seed-${VERSION}-${target}.tar.gz"
           done
