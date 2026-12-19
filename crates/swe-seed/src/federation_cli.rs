@@ -27,6 +27,26 @@ pub enum FederationAction {
         #[arg(long)]
         pubkey: Option<String>,
     },
+    /// Ask the configured Context Kernel for cited context and print the checked packet and bundle
+    ///
+    /// Set SWE_SEED_CONTEXT_KERNEL_URL to a running service, or SWE_SEED_CONTEXT_KERNEL_BIN
+    /// (with SWE_SEED_CONTEXT_CORPUS_ROOT) to start one for this call.
+    Context {
+        /// The work request the context is for
+        work_request: String,
+        /// The collection of documents to look in
+        #[arg(long)]
+        corpus: String,
+        /// The rulebook world the work is pinned to (world:<name>@sha256:<digest>)
+        #[arg(long)]
+        world_ref: String,
+        /// What to look for; every document in the collection when absent
+        #[arg(long)]
+        query: Option<String>,
+        /// Refuse context that the Context Kernel reports as incomplete
+        #[arg(long)]
+        require_complete: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -94,6 +114,49 @@ pub fn run_run(
         }))?
     );
     Ok(ExitCode::SUCCESS)
+}
+
+/// Cited context for one work request, checked at the boundary. No Context Kernel, no model identity, a foreign world or
+/// zero citations are all errors: the caller is never handed context that was not really acquired.
+fn acquire_context(
+    root: &std::path::Path,
+    work_request: &str,
+    corpus: &str,
+    world_ref: &str,
+    query: Option<&str>,
+    require_complete: bool,
+) -> Result<serde_json::Value> {
+    use swe_seed_core::federation::{
+        resolve_from_root, ContextKernelClient, ContextRequest, VerifiedDomainIdentity, WorldRef,
+    };
+    let world_ref = WorldRef::parse(world_ref)?;
+    let domain_identity = VerifiedDomainIdentity::from_resolved(&resolve_from_root(root))?;
+    let mut client = ContextKernelClient::from_env().ok_or_else(|| {
+        anyhow::anyhow!(
+            "no Context Kernel is configured; set SWE_SEED_CONTEXT_KERNEL_URL or SWE_SEED_CONTEXT_KERNEL_BIN"
+        )
+    })??;
+    let service = client.negotiate()?;
+    let packet = client.acquire_context(ContextRequest {
+        work_request_id: work_request,
+        context_requirement_id: &format!("{work_request}:context"),
+        corpus_id: corpus,
+        query,
+        domain_identity: &domain_identity,
+        world_ref: &world_ref,
+        require_complete,
+        authority_decision_id: None,
+        authority_reference: None,
+        required: true,
+    })?;
+    Ok(serde_json::json!({
+        "context_kernel": { "name": service.name, "version": service.version },
+        "citations": packet.citation_count(),
+        "retrieval_completeness": packet.retrieval_completeness().as_str(),
+        "omissions": packet.omissions(),
+        "context_packet": packet.envelope,
+        "context_bundle": packet.bundle(),
+    }))
 }
 
 pub fn run_federation(root: &std::path::Path, action: FederationAction) -> Result<ExitCode> {
@@ -200,6 +263,32 @@ pub fn run_federation(root: &std::path::Path, action: FederationAction) -> Resul
             }
             println!("{}", serde_json::to_string_pretty(&envelope)?);
             Ok(ExitCode::SUCCESS)
+        }
+        FederationAction::Context {
+            work_request,
+            corpus,
+            world_ref,
+            query,
+            require_complete,
+        } => {
+            let acquired = acquire_context(
+                root,
+                &work_request,
+                &corpus,
+                &world_ref,
+                query.as_deref(),
+                require_complete,
+            );
+            match acquired {
+                Ok(context) => {
+                    println!("{}", serde_json::to_string_pretty(&context)?);
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(e) => {
+                    eprintln!("federation context: {e:#}");
+                    Ok(ExitCode::from(1))
+                }
+            }
         }
         FederationAction::Verify { file, key, pubkey } => {
             use swe_seed_core::federation::{
