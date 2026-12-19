@@ -74,6 +74,13 @@ graph LR
 - Signs the digest using the Ed25519 private key.
 - Wraps the trace and signature into a `SemanticEventEnvelope`.
 
+### 3. Context Acquisition
+
+- `swe-seed federation context <work-request> --corpus <id> --world-ref <world>` asks the Context Kernel for cited context and prints the checked `context_packet` and `context_bundle` as JSON, ready for a governed work request.
+- Configure it with `SWE_SEED_CONTEXT_KERNEL_URL` (a running service) or `SWE_SEED_CONTEXT_KERNEL_BIN` plus `SWE_SEED_CONTEXT_CORPUS_ROOT` (started for the call).
+- It also needs the repository's domain model manifest (`SEA_ROOT`, `SEA_MANIFEST_PATH`, or the manifest in the repository). The world reference does not stand in for it: the two name different things.
+- It exits with an error, and prints no context, when no Context Kernel is configured or reachable, the repository has no resolved domain model, the answer is for another world or work request, or nothing was cited.
+
 ---
 
 ## 7. State
