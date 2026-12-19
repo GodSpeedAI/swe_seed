@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/GodSpeedAI/swe_seed/compare/v0.1.0...v0.2.0) (2026-12-19)
+
+
+### Features
+
+* **federation:** ask the Context Kernel for context from the command line ([#21](https://github.com/GodSpeedAI/swe_seed/issues/21)) ([a774b27](https://github.com/GodSpeedAI/swe_seed/commit/a774b276c7977aa86f20591a978adaa2b81f01c8))
+
 ## 0.1.0 (2026-12-19)
 
 
