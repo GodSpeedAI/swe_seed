@@ -13,5 +13,6 @@ tests/fixtures/
 reference/
 # Written by release-please.
 CHANGELOG.md
+.github/release-please-manifest.json
 # Byte-identical copies of harness route/skill/playbook cards; do not reformat.
 crates/swe-seed-core/resources/harness/
