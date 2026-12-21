@@ -137,6 +137,11 @@ release)
   # Publishing is what creates the tag, at the target commit. FAKE_TAG_FLIPS_TO
   # makes it appear at another commit instead, as a writer acting in the
   # instant of publication would.
+  # FAKE_PUBLISHED_ON_UPLOAD=1: someone publishes the release while its
+  # packages are being attached.
+  if [ "$2" = upload ] && [ -n "${FAKE_PUBLISHED_ON_UPLOAD:-}" ]; then
+    sed -i 's/"draft": true/"draft": false/' "$FIX/releases.json"
+  fi
   if [ "$2" = edit ]; then # gh release <edit> <tag> ...
     tag="$3" at=""
     while [ "$#" -gt 1 ]; do
@@ -745,6 +750,13 @@ touch "$FIX/fail/releases"
 run_publish list-error
 expect_exit publish-list-error fail "could not list the releases"
 expect_calls publish-list-error EMPTY
+
+# Published by someone else while this run was attaching the packages.
+reset_fixtures
+one_release true "$AAAA"
+run_publish published-during-the-upload FAKE_PUBLISHED_ON_UPLOAD=1
+expect_exit publish-published-during-the-upload fail "is no longer a draft; refusing to replace the packages of a published release"
+expect_calls publish-published-during-the-upload "release upload v0.3.0 dist/swe-seed-0.3.0-x86_64-unknown-linux-gnu.tar.gz --clobber"
 
 # A tag created at another commit in the instant of publication: GitHub keeps
 # it, so the publication names another commit than the packages. The run must

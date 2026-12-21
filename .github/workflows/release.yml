@@ -443,6 +443,10 @@ jobs:
             || fail "the draft $TAG is for commit $target, but this run built $SHA; refusing to attach to it"
           gh release upload "$TAG" dist/* --clobber
 
+          # Read once more right before the publication: the upload took time.
+          target="$(draft_target)" || exit 1
+          [ "$target" = "$SHA" ] \
+            || fail "the draft $TAG is for commit $target, but this run built $SHA; refusing to publish under it"
           tag_sha="$(tag_commit "$TAG")" || exit 1
           [ -z "$tag_sha" ] || [ "$tag_sha" = "$SHA" ] \
             || fail "tag $TAG points at $tag_sha, not at $SHA; refusing to publish packages built from $SHA under it"
