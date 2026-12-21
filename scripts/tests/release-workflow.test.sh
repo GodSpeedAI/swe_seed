@@ -1,23 +1,35 @@
 #!/usr/bin/env bash
 # Tests for the run: step scripts in .github/workflows/release.yml.
 #
-# The `resolve` step and the ci-gate step are extracted VERBATIM from the
-# workflow file and executed against a fixture-serving fake `gh` in a temp
-# dir that is prepended to PATH for the child process only. The fake applies
-# `--jq` expressions with the real jq binary, exactly like `gh api` does, and
-# never execs anything found on PATH (the only external program it runs is
-# the absolute-path jq handed to it via FAKE_GH_JQ).
+# Four step scripts are extracted VERBATIM from the workflow file and executed
+# against a fixture-serving fake `gh` in a temp dir that is prepended to PATH
+# for the child process only. The fake applies `--jq` expressions with the real
+# jq binary, exactly like `gh api` does, and never execs anything found on
+# PATH (the only external program it runs is the absolute-path jq handed to it
+# via FAKE_GH_JQ). A missing ref fixture is answered like the real `gh` (a 404
+# on stderr, exit 1); a marker file under the fixture's fail/ directory makes
+# an endpoint class answer like an API failure (exit 1).
 #
 # Covered behavior:
-#   resolve  fresh path   release_created=true -> verify + emit job outputs
+#   resolve  fresh path   release_created=true -> verify + emit job outputs;
+#                         refuses while another draft is pending
 #   resolve  resume path  exactly one pending vX.Y.Z draft -> verify + outputs
 #   resolve  fail-closed  bad sha, unreachable commit, tag/commit mismatch,
-#                         0 or >1 pending drafts, dispatch handling
-#   ci-gate               green CI run required for exactly the release commit,
-#                         unrelated workflows filtered out, polling, timeout
+#                         0 or >1 pending drafts, and every failed API call
+#   ci-gate               green push CI run required for exactly the release
+#                         commit; other events, commits and workflows do not
+#                         count; polling; timeout
+#   publish guard         the release is still the draft for the built commit;
+#                         already published at that commit -> nothing to do;
+#                         anything else refused
+#   publish step          the tag must be absent or at the built commit before
+#                         the release is published
 #   output pairing        keys written to $GITHUB_OUTPUT by resolve == keys
 #                         the workflow YAML reads from the step and passes
 #                         to downstream jobs
+#
+# Every case asserts the script's exit status. A refusal must also say why
+# ("ERROR: ..." in the log): a crash is not a refusal.
 #
 # Only the constant deadline (35*60 -> 2) and the poll sleep (30 -> 0.5) of
 # the ci-gate script are shortened for local speed; everything else is the
@@ -40,7 +52,7 @@ JQ_BIN="$(command -v jq)" || die "jq is required"
 
 # --- extraction -------------------------------------------------------------
 
-# extract_run_block <step-anchor-egrep>: print the run: block of the first
+# extract_run_block <step-anchor-regex>: print the run: block of the first
 # step whose line matches the anchor, deindented to column 0.
 extract_run_block() {
   awk -v anchor="$1" '
@@ -64,7 +76,7 @@ extract_run_block() {
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-mkdir -p "$WORK/bin" "$WORK/out" "$WORK/fix/compare" "$WORK/fix/ref-tags" "$WORK/fix/git-tags"
+mkdir -p "$WORK/bin" "$WORK/out" "$WORK/fix"
 SYSBIN="/usr/bin:/bin"
 FIX="$WORK/fix"
 
@@ -90,14 +102,30 @@ die() {
   exit 1
 }
 
-serve() { # <fixture-relative-path>: 404 (exit 1) when absent
+# failing <class>: true when the test asked for this endpoint class to fail
+# like an API error.
+failing() { [ -e "$FIX/fail/$1" ]; }
+
+api_failure() {
+  echo "gh: upstream request timeout (HTTP 502) (https://api.github.com)" >&2
+  exit 1
+}
+
+serve() { # <fixture-relative-path>
   local f="$FIX/$1"
   [ -f "$f" ] || die "no fixture for $1 (endpoint: $*)"
   cat "$f"
 }
 
-[ "${1:-}" = "api" ] || die "fake gh only supports: api (got: $*)"
-shift
+case "${1:-}" in
+api) shift ;;
+release)
+  # gh release <upload|edit> <tag> ...: the call is recorded; nothing is written.
+  printf '%s\n' "$*" >>"$FIX/release-calls"
+  exit 0
+;;
+*) die "fake gh only supports: api, release (got: $*)" ;;
+esac
 if [ "${1:-}" = "--paginate" ]; then
   shift
 fi
@@ -115,6 +143,7 @@ while [ $# -gt 0 ]; do
 done
 
 body=""
+filtered=""
 case "$endpoint" in
 "repos/$REPO")
   body="$(serve repo.json)"
@@ -123,21 +152,31 @@ case "$endpoint" in
   body="$(serve "compare/${endpoint##*...}.json")"
   ;;
 "repos/$REPO/git/ref/tags/"*)
+  failing ref-tags && api_failure
+  if [ ! -f "$FIX/ref-tags/${endpoint##*/}.json" ]; then
+    # What the real gh prints for a ref that does not exist.
+    echo "gh: Not Found (HTTP 404)" >&2
+    exit 1
+  fi
   body="$(serve "ref-tags/${endpoint##*/}.json")"
   ;;
 "repos/$REPO/git/tags/"*)
   body="$(serve "git-tags/${endpoint##*/}.json")"
   ;;
 "repos/$REPO/releases"*)
+  failing releases && api_failure
   body="$(serve releases.json)"
   ;;
 "repos/$REPO/actions/runs"*)
-  # Poll flip: from the second call on, serve runs-next.json when present.
+  # The API answers only the runs whose head is the requested commit.
+  failing runs && api_failure
   base="runs.json"
-  if [ "$n" -ge 2 ] && [ -f "$FIX/runs-next.json" ]; then
+  if [ "$n" -ge 2 ] && [ -f "$FIX/runs-next.json" ]; then # poll flip
     base="runs-next.json"
   fi
-  body="$(serve "$base")"
+  sha="${endpoint#*head_sha=}"
+  sha="${sha%%&*}"
+  body="$("$JQ" -c --arg sha "$sha" '.workflow_runs |= map(select(.head_sha == $sha))' <"$FIX/$base")"
   ;;
 *)
   die "unexpected endpoint: $endpoint"
@@ -156,10 +195,15 @@ chmod +x "$WORK/bin/gh"
 
 RESOLVE_SH="$WORK/resolve.sh"
 CIGATE_SH="$WORK/cigate.sh"
+GUARD_SH="$WORK/guard.sh"
+PUBLISH_SH="$WORK/publish.sh"
 extract_run_block '- id: resolve$' >"$RESOLVE_SH"
 extract_run_block '- name: Wait for a green CI run' >"$CIGATE_SH"
-[ -s "$RESOLVE_SH" ] || die "could not extract the resolve run: block"
-[ -s "$CIGATE_SH" ] || die "could not extract the ci-gate run: block"
+extract_run_block '- name: The release is still the draft this run resolved' >"$GUARD_SH"
+extract_run_block '- name: Publish the release' >"$PUBLISH_SH"
+for script in "$RESOLVE_SH" "$CIGATE_SH" "$GUARD_SH" "$PUBLISH_SH"; do
+  [ -s "$script" ] || die "could not extract a step's run: block (got an empty $script)"
+done
 # Fast ci-gate: only the deadline and the poll sleep are shortened.
 sed -e 's/35 \* 60/2/' -e 's/sleep 30/sleep 0.5/' "$CIGATE_SH" >"$CIGATE_SH.fast"
 
@@ -171,10 +215,12 @@ DDDD=dddd000000000000000000000000000000000004 # unknown on the remote
 TAGOBJ=tagobj111111111111111111111111111111111
 
 reset_fixtures() { # compare fixtures: AAAA behind, BBBB identical, CCCC diverged, EEEE ahead
-  rm -rf "$FIX/compare" "$FIX/ref-tags" "$FIX/git-tags" "$FIX/releases.json" \
-    "$FIX/runs.json" "$FIX/runs-next.json" "$FIX/.call-count" "$FIX/repo.json"
-  mkdir -p "$FIX/compare" "$FIX/ref-tags" "$FIX/git-tags"
+  rm -rf "$FIX/compare" "$FIX/ref-tags" "$FIX/git-tags" "$FIX/fail" \
+    "$FIX/releases.json" "$FIX/runs.json" "$FIX/runs-next.json" \
+    "$FIX/.call-count" "$FIX/repo.json" "$FIX/release-calls"
+  mkdir -p "$FIX/compare" "$FIX/ref-tags" "$FIX/git-tags" "$FIX/fail"
   printf '{"default_branch": "main"}\n' >"$FIX/repo.json"
+  printf '[]\n' >"$FIX/releases.json" # the listing succeeds: no release yet
   printf '{"status": "behind"}\n' >"$FIX/compare/$AAAA.json"
   printf '{"status": "identical"}\n' >"$FIX/compare/$BBBB.json"
   printf '{"status": "diverged"}\n' >"$FIX/compare/$CCCC.json"
@@ -190,6 +236,10 @@ fixture_ref_tag() { # <tag> <light|annotated> <sha>
   fi
 }
 
+release_calls() { # what the publish step asked gh to write, one call per line
+  cat "$FIX/release-calls" 2>/dev/null || true
+}
+
 pass=0
 failn=0
 note() { # <ok|FAIL> <message>
@@ -202,26 +252,50 @@ note() { # <ok|FAIL> <message>
   fi
 }
 
-run_resolve() { # <name> [VAR=VAL]...
-  local name="$1"
-  shift
-  rm -f "$WORK/out/$name.ghoutput"
+run_step() { # <script> <name> [VAR=VAL]...  (the exit status lands in <name>.rc)
+  local script="$1" name="$2"
+  shift 2
+  rm -f "$WORK/out/$name.rc"
   env -i PATH="$WORK/bin:$SYSBIN" GH_REPO="GodSpeedAI/swe_seed" \
     FAKE_GH_FIX="$FIX" FAKE_GH_JQ="$JQ_BIN" \
     GITHUB_OUTPUT="$WORK/out/$name.ghoutput" \
-    "$@" bash "$RESOLVE_SH" >"$WORK/out/$name.log" 2>&1
+    "$@" bash "$script" >"$WORK/out/$name.log" 2>&1
+  echo "$?" >"$WORK/out/$name.rc"
 }
 
-expect_rc() { # <name> <ok|fail>
-  local name="$1" want="$2"
+run_resolve() { # <name> [VAR=VAL]...
+  local name="$1"
+  shift
+  run_step "$RESOLVE_SH" "$name" "$@"
+}
+run_cigate() { # <name> [VAR=VAL]...
+  local name="$1"
+  shift
+  run_step "$CIGATE_SH.fast" "ci-$name" SHA="$AAAA" "$@"
+}
+run_guard() { # <name> [VAR=VAL]...
+  local name="$1"
+  shift
+  run_step "$GUARD_SH" "guard-$name" TAG=v0.3.0 SHA="$AAAA" "$@"
+}
+run_publish() { # <name> [VAR=VAL]...
+  local name="$1"
+  shift
+  run_step "$PUBLISH_SH" "publish-$name" TAG=v0.3.0 SHA="$AAAA" "$@"
+}
+
+expect_exit() { # <name> <ok|fail> <words the log must carry>
+  local name="$1" want="$2" must="$3" rc
+  rc="$(cat "$WORK/out/$name.rc" 2>/dev/null)"
   local log="$WORK/out/$name.log"
-  if [ "$want" = ok ] && [ ! -e "$log.fail" ] && grep -q "^mode=" "$WORK/out/$name.ghoutput" 2>/dev/null; then
-    note ok "rc $name"
-  elif [ "$want" = fail ] && [ -s "$log" ] && grep -q "^ERROR:" "$log"; then
-    note ok "rc $name (refused)"
+  if [ "$want" = ok ] && [ "$rc" = 0 ] && grep -qF -- "$must" "$log" 2>/dev/null; then
+    note ok "exit $name"
+  elif [ "$want" = fail ] && [ -n "$rc" ] && [ "$rc" != 0 ] \
+    && grep -q "^ERROR: " "$log" 2>/dev/null && grep -qF -- "$must" "$log" 2>/dev/null; then
+    note ok "exit $name (refused, exit $rc)"
   else
-    note FAIL "rc $name (wanted $want)"
-    sed 's/^/    | /' "$log"
+    note FAIL "exit $name (wanted $want, exit '$rc', expected in log: $must)"
+    sed 's/^/    | /' "$log" 2>/dev/null
   fi
 }
 
@@ -241,7 +315,17 @@ expect_log() { # <name> <fixed-string>
     note ok "log $name: $want"
   else
     note FAIL "log $name missing: $want"
-    sed 's/^/    | /' "$WORK/out/$name.log"
+    sed 's/^/    | /' "$WORK/out/$name.log" 2>/dev/null
+  fi
+}
+
+expect_calls() { # <name> <expected release calls, one per line, or EMPTY>
+  local name="$1" want="$2" got
+  got="$(release_calls)"
+  if { [ "$want" = EMPTY ] && [ -z "$got" ]; } || [ "$got" = "$want" ]; then
+    note ok "written $name"
+  else
+    note FAIL "written $name: gh was asked for [$got], want [$want]"
   fi
 }
 
@@ -249,7 +333,7 @@ expect_log() { # <name> <fixed-string>
 
 reset_fixtures
 run_resolve fresh-happy CREATED=true SHA_OUT=$AAAA TAG_OUT=v0.3.1 VERSION_OUT=0.3.1
-expect_rc fresh-happy ok
+expect_exit fresh-happy ok "release-please created draft release v0.3.1"
 expect_output fresh-happy mode fresh
 expect_output fresh-happy sha $AAAA
 expect_output fresh-happy tag v0.3.1
@@ -257,40 +341,68 @@ expect_output fresh-happy version 0.3.1
 expect_log fresh-happy "tag v0.3.1 does not exist yet (it is created when the draft is published)"
 
 reset_fixtures
+printf '[{"draft": true, "tag_name": "v0.3.1", "target_commitish": "%s", "id": 7}]\n' "$AAAA" >"$FIX/releases.json"
+run_resolve fresh-own-draft-listed CREATED=true SHA_OUT=$AAAA TAG_OUT=v0.3.1 VERSION_OUT=0.3.1
+expect_exit fresh-own-draft-listed ok "release-please created draft release v0.3.1"
+expect_output fresh-own-draft-listed mode fresh
+
+# A release whose own pipeline never finished is still a pending draft:
+# publishing a newer one over it would leave it behind, to be published after.
+reset_fixtures
+cat >"$FIX/releases.json" <<EOF
+[
+ {"draft": true, "tag_name": "v0.4.1", "target_commitish": "$BBBB", "id": 9},
+ {"draft": true, "tag_name": "v0.3.0", "target_commitish": "$AAAA", "id": 7}
+]
+EOF
+run_resolve fresh-other-draft CREATED=true SHA_OUT=$BBBB TAG_OUT=v0.4.1 VERSION_OUT=0.4.1
+expect_exit fresh-other-draft fail "another pending draft release exists besides v0.4.1"
+expect_log fresh-other-draft "v0.3.0 -> $AAAA"
+expect_output fresh-other-draft mode EMPTY
+
+reset_fixtures
+touch "$FIX/fail/releases"
+run_resolve fresh-list-error CREATED=true SHA_OUT=$AAAA TAG_OUT=v0.3.1 VERSION_OUT=0.3.1
+expect_exit fresh-list-error fail "could not list the releases"
+
+reset_fixtures
 fixture_ref_tag v0.3.1 light $AAAA
 run_resolve fresh-tag-light CREATED=true SHA_OUT=$AAAA TAG_OUT=v0.3.1 VERSION_OUT=0.3.1
-expect_rc fresh-tag-light ok
-expect_log fresh-tag-light "tag v0.3.1 already exists at the expected commit"
+expect_exit fresh-tag-light ok "tag v0.3.1 already exists at the expected commit"
 
 reset_fixtures
 fixture_ref_tag v0.3.1 annotated $AAAA
 run_resolve fresh-tag-annotated CREATED=true SHA_OUT=$AAAA TAG_OUT=v0.3.1 VERSION_OUT=0.3.1
-expect_rc fresh-tag-annotated ok
+expect_exit fresh-tag-annotated ok "tag v0.3.1 already exists at the expected commit"
 
 reset_fixtures
 fixture_ref_tag v0.3.1 light $BBBB
 run_resolve fresh-tag-mismatch CREATED=true SHA_OUT=$AAAA TAG_OUT=v0.3.1 VERSION_OUT=0.3.1
-expect_rc fresh-tag-mismatch fail
-expect_log fresh-tag-mismatch "refusing to publish mismatched packages"
+expect_exit fresh-tag-mismatch fail "refusing to publish mismatched packages"
+
+# A ref GitHub could not read is not a missing tag.
+reset_fixtures
+touch "$FIX/fail/ref-tags"
+run_resolve fresh-tag-lookup-error CREATED=true SHA_OUT=$AAAA TAG_OUT=v0.3.1 VERSION_OUT=0.3.1
+expect_exit fresh-tag-lookup-error fail "could not look up tag v0.3.1"
+expect_log fresh-tag-lookup-error "HTTP 502"
+expect_output fresh-tag-lookup-error mode EMPTY
 
 reset_fixtures
 run_resolve fresh-bad-sha CREATED=true SHA_OUT=main TAG_OUT=v0.3.1 VERSION_OUT=0.3.1
-expect_rc fresh-bad-sha fail
-expect_log fresh-bad-sha "is not a full 40-hex commit SHA"
+expect_exit fresh-bad-sha fail "is not a full 40-hex commit SHA"
 
 reset_fixtures
 run_resolve fresh-diverged CREATED=true SHA_OUT=$CCCC TAG_OUT=v0.3.1 VERSION_OUT=0.3.1
-expect_rc fresh-diverged fail
-expect_log fresh-diverged "not reachable from main"
+expect_exit fresh-diverged fail "not reachable from main"
 
 reset_fixtures
 run_resolve fresh-unknown-sha CREATED=true SHA_OUT=$DDDD TAG_OUT=v0.3.1 VERSION_OUT=0.3.1
-expect_rc fresh-unknown-sha fail
-expect_log fresh-unknown-sha "compare status: missing"
+expect_exit fresh-unknown-sha fail "compare status: missing"
 
 reset_fixtures
 run_resolve fresh-ahead CREATED=true SHA_OUT=$EEEE TAG_OUT=v0.3.1 VERSION_OUT=0.3.1
-expect_rc fresh-ahead fail
+expect_exit fresh-ahead fail "not reachable from main"
 
 # --- resolve: resume path ---------------------------------------------------
 
@@ -302,17 +414,16 @@ cat >"$FIX/releases.json" <<EOF
 ]
 EOF
 run_resolve resume-happy CREATED=false
-expect_rc resume-happy ok
+expect_exit resume-happy ok "resuming draft release v0.3.0 (id 7)"
 expect_output resume-happy mode resume
 expect_output resume-happy sha $AAAA
 expect_output resume-happy tag v0.3.0
 expect_output resume-happy version 0.3.0
-expect_log resume-happy "resuming draft release v0.3.0 (id 7)"
 
 reset_fixtures
 printf '[{"draft": false, "tag_name": "v0.2.0", "target_commitish": "%s", "id": 5}]\n' "$BBBB" >"$FIX/releases.json"
 run_resolve resume-none CREATED=false
-expect_rc resume-none ok
+expect_exit resume-none ok "no pending draft release"
 expect_output resume-none mode none
 expect_output resume-none sha EMPTY
 expect_output resume-none tag EMPTY
@@ -321,8 +432,17 @@ expect_output resume-none version EMPTY
 reset_fixtures
 printf '[{"draft": true, "tag_name": "test-draft", "target_commitish": "%s", "id": 9}]\n' "$AAAA" >"$FIX/releases.json"
 run_resolve resume-manual-draft CREATED=false
-expect_rc resume-manual-draft ok
+expect_exit resume-manual-draft ok "no pending draft release"
 expect_output resume-manual-draft mode none
+
+# The decision "exactly one" is made on the whole list or not at all: a
+# listing that failed must not read as "no draft pending".
+reset_fixtures
+printf '[{"draft": true, "tag_name": "v0.3.0", "target_commitish": "%s", "id": 7}]\n' "$AAAA" >"$FIX/releases.json"
+touch "$FIX/fail/releases"
+run_resolve resume-list-error CREATED=false
+expect_exit resume-list-error fail "could not list the releases"
+expect_output resume-list-error mode EMPTY
 
 reset_fixtures
 cat >"$FIX/releases.json" <<EOF
@@ -332,130 +452,228 @@ cat >"$FIX/releases.json" <<EOF
 ]
 EOF
 run_resolve resume-two-drafts CREATED=false
-expect_rc resume-two-drafts fail
-expect_log resume-two-drafts "expected exactly one"
+expect_exit resume-two-drafts fail "expected exactly one"
 expect_log resume-two-drafts "v0.4.0"
 
 reset_fixtures
 printf '[{"draft": true, "tag_name": "v0.3.0", "target_commitish": "", "id": 7}]\n' >"$FIX/releases.json"
 run_resolve resume-empty-target CREATED=false
-expect_rc resume-empty-target fail
-expect_log resume-empty-target "is not a full 40-hex commit SHA"
+expect_exit resume-empty-target fail "is not a full 40-hex commit SHA"
 
 reset_fixtures
 printf '[{"draft": true, "tag_name": "v0.3.0", "target_commitish": null, "id": 7}]\n' >"$FIX/releases.json"
 run_resolve resume-null-target CREATED=false
-expect_rc resume-null-target fail
+expect_exit resume-null-target fail "is not a full 40-hex commit SHA"
 
 reset_fixtures
 printf '[{"draft": true, "tag_name": "v0.3.0", "target_commitish": "%s", "id": 7}]\n' "$CCCC" >"$FIX/releases.json"
 run_resolve resume-diverged-target CREATED=false
-expect_rc resume-diverged-target fail
+expect_exit resume-diverged-target fail "not reachable from main"
 
 reset_fixtures
 fixture_ref_tag v0.3.0 light $AAAA
 printf '[{"draft": true, "tag_name": "v0.3.0", "target_commitish": "%s", "id": 7}]\n' "$AAAA" >"$FIX/releases.json"
 run_resolve resume-tag-same CREATED=false
-expect_rc resume-tag-same ok
+expect_exit resume-tag-same ok "tag v0.3.0 already exists at the expected commit"
 
 reset_fixtures
 fixture_ref_tag v0.3.0 light $BBBB
 printf '[{"draft": true, "tag_name": "v0.3.0", "target_commitish": "%s", "id": 7}]\n' "$AAAA" >"$FIX/releases.json"
 run_resolve resume-tag-differs CREATED=false
-expect_rc resume-tag-differs fail
+expect_exit resume-tag-differs fail "refusing to publish mismatched packages"
+
+reset_fixtures
+printf '[{"draft": true, "tag_name": "v0.3.0", "target_commitish": "%s", "id": 7}]\n' "$AAAA" >"$FIX/releases.json"
+touch "$FIX/fail/ref-tags"
+run_resolve resume-tag-lookup-error CREATED=false
+expect_exit resume-tag-lookup-error fail "could not look up tag v0.3.0"
 
 # workflow_dispatch: release-please step is skipped, so CREATED is empty.
 reset_fixtures
 printf '[{"draft": true, "tag_name": "v0.3.0", "target_commitish": "%s", "id": 7}]\n' "$AAAA" >"$FIX/releases.json"
 run_resolve dispatch-resume CREATED=
-expect_rc dispatch-resume ok
+expect_exit dispatch-resume ok "resuming draft release v0.3.0"
 expect_output dispatch-resume mode resume
 
 reset_fixtures
-printf '[]\n' >"$FIX/releases.json"
 run_resolve dispatch-no-draft CREATED=
-expect_rc dispatch-no-draft ok
+expect_exit dispatch-no-draft ok "no pending draft release"
 expect_output dispatch-no-draft mode none
 
 # --- ci-gate ----------------------------------------------------------------
 
-run_cigate() { # <name> [VAR=VAL]...
-  local name="$1"
-  shift
-  env -i PATH="$WORK/bin:$SYSBIN" GH_REPO="GodSpeedAI/swe_seed" \
-    FAKE_GH_FIX="$FIX" FAKE_GH_JQ="$JQ_BIN" \
-    SHA=$AAAA bash "$CIGATE_SH.fast" >"$WORK/out/ci-$name.log" 2>&1
-}
-
-expect_cigate_rc() { # <name> <ok|fail>
-  local name="$1" want="$2"
-  local log="$WORK/out/ci-$name.log"
-  if [ "$want" = ok ]; then
-    if [ -s "$log" ] && ! grep -q "^ERROR:" "$log" && grep -q "CI succeeded on the release commit" "$log"; then
-      note ok "rc ci-$name"
-      return
-    fi
-  else
-    if grep -q "^ERROR:" "$log"; then
-      note ok "rc ci-$name (refused)"
-      return
-    fi
-  fi
-  note FAIL "rc ci-$name (wanted $want)"
-  sed 's/^/    | /' "$log"
+# Only a push run checks out the release commit itself. Runs of other events
+# (a pull request checks out a synthetic merge), other commits and other
+# workflows do not count, whatever their head SHA or result.
+ci_runs() { # <fixture> <json-array of runs>
+  printf '{"total_count": 1, "workflow_runs": %s}\n' "$2" >"$FIX/$1"
 }
 
 reset_fixtures
-cat >"$FIX/runs.json" <<'EOF'
-{"total_count": 2, "workflow_runs": [
- {"path": ".github/workflows/ci.yml", "status": "completed", "conclusion": "success", "html_url": "u/success"},
- {"path": ".github/workflows/ci.yml", "status": "completed", "conclusion": "cancelled", "html_url": "u/cancelled"}
-]}
-EOF
+ci_runs runs.json '[
+ {"path": ".github/workflows/ci.yml", "event": "push", "head_sha": "'$AAAA'", "status": "completed", "conclusion": "success", "html_url": "u/success"},
+ {"path": ".github/workflows/ci.yml", "event": "push", "head_sha": "'$AAAA'", "status": "completed", "conclusion": "cancelled", "html_url": "u/cancelled"}
+]'
 run_cigate success
-expect_cigate_rc success ok
+expect_exit ci-success ok "CI succeeded on the release commit"
 expect_log ci-success "1/2 completed run(s)"
 
 reset_fixtures
-cat >"$FIX/runs.json" <<'EOF'
-{"total_count": 1, "workflow_runs": [
- {"path": ".github/workflows/release.yml", "status": "in_progress", "conclusion": null}
-]}
-EOF
+ci_runs runs.json '[
+ {"path": ".github/workflows/ci.yml", "event": "push", "head_sha": "'$AAAA'", "status": "completed", "conclusion": "failure", "html_url": "u/push-failed"},
+ {"path": ".github/workflows/ci.yml", "event": "pull_request", "head_sha": "'$AAAA'", "status": "completed", "conclusion": "success", "html_url": "u/pr-green"}
+]'
+run_cigate pr-run-is-not-evidence
+expect_exit ci-pr-run-is-not-evidence fail "CI did not succeed on the release commit"
+expect_log ci-pr-run-is-not-evidence "failure  u/push-failed"
+
+reset_fixtures
+ci_runs runs.json '[
+ {"path": ".github/workflows/ci.yml", "event": "pull_request", "head_sha": "'$AAAA'", "status": "completed", "conclusion": "success", "html_url": "u/pr-green"},
+ {"path": ".github/workflows/ci.yml", "event": "push", "head_sha": "'$BBBB'", "status": "completed", "conclusion": "success", "html_url": "u/other-commit"}
+]'
+run_cigate no-push-run-for-the-commit
+expect_exit ci-no-push-run-for-the-commit fail "no green CI run"
+
+reset_fixtures
+ci_runs runs.json '[
+ {"path": ".github/workflows/release.yml", "event": "push", "head_sha": "'$AAAA'", "status": "in_progress", "conclusion": null}
+]'
 run_cigate filtered
-expect_cigate_rc filtered fail
-expect_log ci-filtered "no green CI run"
+expect_exit ci-filtered fail "no green CI run"
 
 reset_fixtures
-cat >"$FIX/runs.json" <<'EOF'
-{"total_count": 1, "workflow_runs": [
- {"path": ".github/workflows/ci.yml", "status": "completed", "conclusion": "failure", "html_url": "u/fail"}
-]}
-EOF
+ci_runs runs.json '[
+ {"path": ".github/workflows/ci.yml", "event": "push", "head_sha": "'$AAAA'", "status": "completed", "conclusion": "failure", "html_url": "u/fail"}
+]'
 run_cigate failure
-expect_cigate_rc failure fail
-expect_log ci-failure "CI did not succeed on the release commit"
+expect_exit ci-failure fail "CI did not succeed on the release commit"
 
 reset_fixtures
-cat >"$FIX/runs.json" <<'EOF'
-{"total_count": 1, "workflow_runs": [
- {"path": ".github/workflows/ci.yml", "status": "in_progress", "conclusion": null, "html_url": "u/running"}
-]}
-EOF
-cat >"$FIX/runs-next.json" <<'EOF'
-{"total_count": 1, "workflow_runs": [
- {"path": ".github/workflows/ci.yml", "status": "completed", "conclusion": "success", "html_url": "u/done"}
-]}
-EOF
+ci_runs runs.json '[
+ {"path": ".github/workflows/ci.yml", "event": "push", "head_sha": "'$AAAA'", "status": "in_progress", "conclusion": null, "html_url": "u/running"}
+]'
+ci_runs runs-next.json '[
+ {"path": ".github/workflows/ci.yml", "event": "push", "head_sha": "'$AAAA'", "status": "completed", "conclusion": "success", "html_url": "u/done"}
+]'
 run_cigate poll
-expect_cigate_rc poll ok
+expect_exit ci-poll ok "CI succeeded on the release commit"
 expect_log ci-poll "waiting for CI on"
 
 reset_fixtures
 printf '{"total_count": 0, "workflow_runs": []}\n' >"$FIX/runs.json"
 run_cigate timeout
-expect_cigate_rc timeout fail
-expect_log ci-timeout "no green CI run"
+expect_exit ci-timeout fail "no green CI run"
+
+reset_fixtures
+ci_runs runs.json '[
+ {"path": ".github/workflows/ci.yml", "event": "push", "head_sha": "'$AAAA'", "status": "completed", "conclusion": "success", "html_url": "u/success"}
+]'
+touch "$FIX/fail/runs"
+run_cigate list-error
+expect_exit ci-list-error fail "could not list the CI runs"
+
+# --- publish: the guard -----------------------------------------------------
+
+# One release named v0.3.0 (TAG), built from AAAA (SHA).
+one_release() { # <draft true|false> <target commit> [tag]
+  printf '[{"draft": %s, "tag_name": "%s", "target_commitish": "%s", "id": 7}]\n' "$1" "${3:-v0.3.0}" "$2" >"$FIX/releases.json"
+}
+
+reset_fixtures
+one_release true "$AAAA"
+run_guard draft
+expect_exit guard-draft ok "the draft v0.3.0 is still pending for $AAAA"
+expect_output guard-draft state draft
+
+# Another run finished the release while this one waited (a rerun of failed
+# jobs keeps the resolver's answers): nothing is written, and the run passes.
+reset_fixtures
+one_release false "$AAAA"
+fixture_ref_tag v0.3.0 light "$AAAA"
+run_guard published-here
+expect_exit guard-published-here ok "another run finished it"
+expect_output guard-published-here state published
+
+reset_fixtures
+one_release false "$AAAA"
+fixture_ref_tag v0.3.0 annotated "$AAAA"
+run_guard published-here-annotated
+expect_exit guard-published-here-annotated ok "another run finished it"
+expect_output guard-published-here-annotated state published
+
+reset_fixtures
+one_release false "$AAAA"
+fixture_ref_tag v0.3.0 light "$BBBB"
+run_guard published-elsewhere
+expect_exit guard-published-elsewhere fail "already published and its tag points at $BBBB, not at $AAAA"
+expect_output guard-published-elsewhere state EMPTY
+
+reset_fixtures
+one_release false "$AAAA"
+run_guard published-without-tag
+expect_exit guard-published-without-tag fail "already published and its tag points at nothing"
+
+reset_fixtures
+one_release true "$BBBB"
+run_guard draft-for-another-commit
+expect_exit guard-draft-for-another-commit fail "the draft v0.3.0 is for commit $BBBB, but this run built $AAAA"
+expect_output guard-draft-for-another-commit state EMPTY
+
+reset_fixtures
+one_release false "$BBBB" v0.2.0
+run_guard no-such-release
+expect_exit guard-no-such-release fail "expected exactly one release named v0.3.0 and found 0"
+
+reset_fixtures
+printf '[{"draft": true, "tag_name": "v0.3.0", "target_commitish": "%s", "id": 7}, {"draft": true, "tag_name": "v0.3.0", "target_commitish": "%s", "id": 8}]\n' "$AAAA" "$AAAA" >"$FIX/releases.json"
+run_guard two-releases
+expect_exit guard-two-releases fail "expected exactly one release named v0.3.0 and found 2"
+
+reset_fixtures
+one_release true "$AAAA"
+touch "$FIX/fail/releases"
+run_guard list-error
+expect_exit guard-list-error fail "could not list the releases"
+
+reset_fixtures
+one_release false "$AAAA"
+touch "$FIX/fail/ref-tags"
+run_guard tag-lookup-error
+expect_exit guard-tag-lookup-error fail "could not look up tag v0.3.0"
+
+# --- publish: the step ------------------------------------------------------
+
+reset_fixtures
+run_publish creates-the-tag
+expect_exit publish-creates-the-tag ok "published v0.3.0 at $AAAA with complete packages"
+expect_calls publish-creates-the-tag "release edit v0.3.0 --draft=false --target $AAAA"
+
+reset_fixtures
+fixture_ref_tag v0.3.0 light "$AAAA"
+run_publish tag-already-here
+expect_exit publish-tag-already-here ok "published v0.3.0 at $AAAA with complete packages"
+expect_calls publish-tag-already-here "release edit v0.3.0 --draft=false --target $AAAA"
+
+reset_fixtures
+fixture_ref_tag v0.3.0 annotated "$AAAA"
+run_publish tag-already-here-annotated
+expect_exit publish-tag-already-here-annotated ok "published v0.3.0 at $AAAA with complete packages"
+expect_calls publish-tag-already-here-annotated "release edit v0.3.0 --draft=false --target $AAAA"
+
+# GitHub does not move a tag that exists: publishing under one that points
+# elsewhere would name a commit the packages were not built from.
+reset_fixtures
+fixture_ref_tag v0.3.0 light "$BBBB"
+run_publish tag-elsewhere
+expect_exit publish-tag-elsewhere fail "tag v0.3.0 points at $BBBB, not at $AAAA; refusing to publish"
+expect_calls publish-tag-elsewhere EMPTY
+
+reset_fixtures
+touch "$FIX/fail/ref-tags"
+run_publish tag-lookup-error
+expect_exit publish-tag-lookup-error fail "could not look up tag v0.3.0"
+expect_calls publish-tag-lookup-error EMPTY
 
 # --- output pairing (step -> YAML -> downstream jobs) -----------------------
 
@@ -466,7 +684,10 @@ yaml_reads() { # <dotted-prefix>, e.g. steps.resolve.outputs: print the bare key
     sort -u
 }
 
-written="$(cat "$WORK"/out/*.ghoutput 2>/dev/null | grep '^[a-z_]*=' | cut -d= -f1 | sort -u)"
+written="$(for f in "$WORK"/out/*.ghoutput; do
+  case "$(basename "$f")" in guard-* | publish-*) continue ;; esac
+  grep '^[a-z_]*=' "$f" 2>/dev/null
+done | cut -d= -f1 | sort -u)"
 yaml_from_step="$(yaml_reads 'steps.resolve.outputs')"
 yaml_from_jobs="$(yaml_reads 'needs.release-please.outputs')"
 expected="$(printf 'mode\nsha\ntag\nversion\n' | sort -u)"
@@ -485,6 +706,14 @@ if [ "$written" = "$expected" ]; then
   note ok "pairing: observed GITHUB_OUTPUT keys match the YAML contract"
 else
   note FAIL "pairing: observed keys [$written] vs expected [$expected]"
+fi
+
+# The guard's answer is what the writing steps wait on.
+guarded="$(grep -c "steps.release.outputs.state == 'draft'" "$RELEASE_YML")"
+if [ "$guarded" = 4 ]; then # download, verify, upload, publish
+  note ok "pairing: every writing step runs only on the guard's draft answer"
+else
+  note FAIL "pairing: $guarded steps wait on the guard's answer, expected 4"
 fi
 
 # --- summary ----------------------------------------------------------------

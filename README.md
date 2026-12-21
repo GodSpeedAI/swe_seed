@@ -972,6 +972,7 @@ Prerequisites:
 - Rust 1.75+
 - `cargo`
 - [`just`](https://github.com/casey/just)
+- [`jq`](https://jqlang.github.io/jq/) (the release workflow tests that `just ci` runs use it)
 
 Clone the repository, then:
 

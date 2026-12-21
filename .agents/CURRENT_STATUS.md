@@ -14,10 +14,23 @@ at exactly the release commit.
 - `scripts/tests/release-workflow.test.sh` (new, executable, wired into `scripts/ci.sh` run_test): extracts the resolve + ci-gate `run:` scripts verbatim from release.yml and tests them against a fixture-serving fake `gh` (`--jq` through real jq; endpoint in `$2`; lowercase `git/ref/tags/<tag>`; no exec of PATH commands). 57 cases plus step-to-YAML output-pairing checks.
 - `docs/workflows/release-and-recovery.md` (new) + `docs/documentation-map.md` row: lifecycle, states, recovery R1-R5.
 
+CodeRabbit review of the first commit, read and answered on PR #23; five valid findings, fixed in
+the second commit. A failed release listing read as "no draft pending" and a failed tag lookup as
+"no tag yet" (both now stop the run). The CI gate accepted a `pull_request` run whose head is the
+release commit, which checks out a synthetic merge (only push runs count now). A fresh release
+ignored an older pending draft, which a later run would then publish out of order (the resolver
+refuses while another draft is pending). The publish job wrote to whatever release carried the
+tag, so a rerun of an older run could replace the packages of a release another run had
+published, and a tag created since the resolver ran was not checked (the job now requires the
+release to be the draft for the built commit, succeeds without writing when it is already
+published at that commit, and checks the tag again right before publishing). `jq`, which
+`just test` and `just ci` now need, is declared in `.mise.toml`, `devbox.json`,
+`scripts/doctor.sh` and the README.
+
 ## Current proof
 
 - `actionlint -no-color -oneline` (1.7.12 + shellcheck): 0 findings on HEAD (a783e87, via temp git worktree) and 0 on the final state.
-- `scripts/tests/release-workflow.test.sh`: 57 pass / 0 fail. RED demonstrated: sabotaged copy (draft filter flipped + one output renamed) -> 18 failures, exit 1.
+- `scripts/tests/release-workflow.test.sh`: 88 pass / 0 fail over four step scripts (resolve, ci-gate, the publish guard, the publish step); every case asserts the exit status, and a refusal must say why. Six mutations, one per fix, each fail 2 to 8 of the cases written for it and are restored.
 - `pnpm exec prettier --check .`: clean.
 - `just ci`: exit 0 (73 test suites ok, includes the new workflow tests). Two pre-existing Rust warnings (`unused import: BundleFacts`, `function identity is never used`) recorded in DEBT.md; no Rust code changed by this work.
 

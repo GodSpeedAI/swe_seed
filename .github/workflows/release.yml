@@ -13,7 +13,9 @@ name: Release
 # the workflow looks up the single pending draft through the GitHub API,
 # verifies its target commit is on main, and runs the same
 # package -> gate -> publish path. There is no caller-typed ref input; the
-# only commit a run may build is the release commit itself.
+# only commit a run may build is the release commit itself. Before anything
+# is written, the release must still be that draft, for that commit; a run
+# that finds it already published by another run succeeds without touching it.
 # See docs/workflows/release-and-recovery.md for the recovery procedures.
 
 on:
@@ -93,6 +95,7 @@ jobs:
           }
 
           DEFAULT_BRANCH="$(gh api "repos/$GH_REPO" --jq .default_branch)"
+          TAG_LOOKUP_ERROR="$(mktemp)"
 
           # compare_status <sha>: GitHub compare status of
           # "<default-branch>...<sha>":
@@ -103,11 +106,40 @@ jobs:
             gh api "repos/$GH_REPO/compare/$DEFAULT_BRANCH...$1" --jq .status 2>/dev/null || echo missing
           }
 
+          # pending_drafts: the draft releases whose tag is vX.Y.Z, one per
+          # line as <target commit> TAB <tag> TAB <id>. Anything else (manual
+          # drafts, other tag grammars) is not this pipeline's business.
+          # Pagination-safe: jq runs per page.
+          pending_drafts() {
+            gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+              --jq '.[] | select(.draft == true and (.tag_name | test("^v[0-9]+[.][0-9]+[.][0-9]+$"))) | "\(.target_commitish)\t\(.tag_name)\t\(.id)"'
+          }
+
+          # tag_commit <tag>: the commit the tag points at (annotated tags are
+          # dereferenced), or nothing when GitHub confirms there is no such
+          # ref. Any other outcome of the lookup stops the run: a ref GitHub
+          # could not read is not a missing tag.
+          tag_commit() {
+            local tag="$1" tag_obj tag_type tag_sha
+            if ! tag_obj="$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq '{type: .object.type, sha: .object.sha}' 2>"$TAG_LOOKUP_ERROR")"; then
+              grep -q 'HTTP 404' "$TAG_LOOKUP_ERROR" \
+                || fail "could not look up tag $tag ($(tr -d '\n' <"$TAG_LOOKUP_ERROR")); refusing to decide without it"
+              return 0
+            fi
+            tag_type="$(jq -r .type <<<"$tag_obj")"
+            tag_sha="$(jq -r .sha <<<"$tag_obj")"
+            if [ "$tag_type" = "tag" ]; then
+              tag_sha="$(gh api "repos/$GH_REPO/git/tags/$tag_sha" --jq .object.sha)" \
+                || fail "could not dereference the annotated tag $tag"
+            fi
+            echo "$tag_sha"
+          }
+
           # verify_target <sha> <tag>: identity checks shared by the fresh and
           # resume paths. Every downstream checkout builds this commit and
           # nothing else.
           verify_target() {
-            local sha="$1" tag="$2" status tag_obj tag_type tag_sha
+            local sha="$1" tag="$2" status tag_sha
             echo "$sha" | grep -Eq '^[0-9a-f]{40}$' \
               || fail "target commit '$sha' is not a full 40-hex commit SHA; refusing to build"
             status="$(compare_status "$sha")"
@@ -116,13 +148,8 @@ jobs:
             *) fail "target commit $sha is not reachable from $DEFAULT_BRANCH (compare status: $status); refusing to build" ;;
             esac
             # If the tag already exists it must point at exactly this commit.
-            # Release tags are lightweight; dereference annotated ones.
-            if tag_obj="$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq '{type: .object.type, sha: .object.sha}' 2>/dev/null)"; then
-              tag_type="$(jq -r .type <<<"$tag_obj")"
-              tag_sha="$(jq -r .sha <<<"$tag_obj")"
-              if [ "$tag_type" = "tag" ]; then
-                tag_sha="$(gh api "repos/$GH_REPO/git/tags/$tag_sha" --jq .object.sha)"
-              fi
+            tag_sha="$(tag_commit "$tag")" || exit 1
+            if [ -n "$tag_sha" ]; then
               [ "$tag_sha" = "$sha" ] \
                 || fail "tag $tag already exists at $tag_sha, not at $sha; refusing to publish mismatched packages"
               echo "tag $tag already exists at the expected commit"
@@ -131,18 +158,26 @@ jobs:
             fi
           }
 
+          draft_lines="$(pending_drafts)" \
+            || fail "could not list the releases of $GH_REPO; refusing to decide on an incomplete list"
+
           if [ "$CREATED" = "true" ]; then
             MODE=fresh
             SHA="$SHA_OUT"
             TAG="$TAG_OUT"
             VERSION="$VERSION_OUT"
             echo "release-please created draft release $TAG for $SHA"
+            # A draft may already be pending from a release that never
+            # finished. Publishing this one would leave it behind, and a later
+            # run would then publish that older version after this one.
+            others="$(awk -F '\t' -v tag="$TAG" '$2 != tag && length($0)' <<<"$draft_lines")"
+            if [ -n "$others" ]; then
+              awk -F '\t' '{ print "  " $2 " -> " $1 }' <<<"$others" >&2
+              fail "another pending draft release exists besides $TAG; finish or delete it first (see docs/workflows/release-and-recovery.md)"
+            fi
           else
-            # Pending drafts are draft releases whose tag is vX.Y.Z.
-            # Anything else (manual drafts, other tag grammars) is not this
-            # pipeline's business. Pagination-safe: jq runs per page.
-            draft_lines="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
-              --jq '.[] | select(.draft == true and (.tag_name | test("^v[0-9]+[.][0-9]+[.][0-9]+$"))) | "\(.target_commitish)\t\(.tag_name)\t\(.id)"' || true)"
+            # Resume: exactly one pending draft. The decision is made on the
+            # whole list or not at all (a failed listing stopped the run above).
             count="$(grep -c . <<<"$draft_lines" || true)"
             case "$count" in
             0)
@@ -210,9 +245,14 @@ jobs:
           # a CI run; this run starts alongside it. Wait until every run for
           # exactly this commit has completed, then require at least one
           # success. Fail closed on failure, cancellation, or no run at all.
+          # Only a push run counts: it checks out the pushed commit itself.
+          # A pull request run with the same head SHA (the release commit as
+          # the head of some open PR) checks out a synthetic merge instead,
+          # so its result says nothing about the release commit.
           while :; do
             runs="$(gh api "repos/$GH_REPO/actions/runs?head_sha=$SHA&per_page=100" \
-              --jq '[.workflow_runs[] | select(.path == ".github/workflows/ci.yml")]')"
+              --jq '[.workflow_runs[] | select(.path == ".github/workflows/ci.yml" and .event == "push")]')" \
+              || fail "could not list the CI runs of $SHA"
             total="$(jq length <<<"$runs")"
             completed="$(jq '[.[] | select(.status == "completed")] | length' <<<"$runs")"
             succeeded="$(jq '[.[] | select(.status == "completed" and .conclusion == "success")] | length' <<<"$runs")"
@@ -245,13 +285,72 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      # The release is written only if it is still the draft this run
+      # resolved, for the commit this run built. Another run may have
+      # finished that draft while this one waited (a rerun of failed jobs
+      # keeps the resolver's answers), and nothing here may replace the
+      # packages of a public release.
+      - name: The release is still the draft this run resolved
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "ERROR: $*" >&2
+            exit 1
+          }
+          TAG_LOOKUP_ERROR="$(mktemp)"
+
+          # tag_commit <tag>: the commit the tag points at (annotated tags are
+          # dereferenced), or nothing when GitHub confirms there is no such
+          # ref. Any other outcome of the lookup stops the run.
+          tag_commit() {
+            local tag="$1" tag_obj tag_type tag_sha
+            if ! tag_obj="$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq '{type: .object.type, sha: .object.sha}' 2>"$TAG_LOOKUP_ERROR")"; then
+              grep -q 'HTTP 404' "$TAG_LOOKUP_ERROR" \
+                || fail "could not look up tag $tag ($(tr -d '\n' <"$TAG_LOOKUP_ERROR")); refusing to decide without it"
+              return 0
+            fi
+            tag_type="$(jq -r .type <<<"$tag_obj")"
+            tag_sha="$(jq -r .sha <<<"$tag_obj")"
+            if [ "$tag_type" = "tag" ]; then
+              tag_sha="$(gh api "repos/$GH_REPO/git/tags/$tag_sha" --jq .object.sha)" \
+                || fail "could not dereference the annotated tag $tag"
+            fi
+            echo "$tag_sha"
+          }
+
+          # One line per release named $TAG: <is a draft> TAB <target commit>.
+          named="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == env.TAG) | "\(.draft)\t\(.target_commitish)"')" \
+            || fail "could not list the releases of $GH_REPO"
+          count="$(grep -c . <<<"$named" || true)"
+          [ "$count" = 1 ] \
+            || fail "expected exactly one release named $TAG and found $count; see docs/workflows/release-and-recovery.md"
+          IFS=$'\t' read -r draft target <<<"$named"
+
+          if [ "$draft" = true ]; then
+            [ "$target" = "$SHA" ] \
+              || fail "the draft $TAG is for commit $target, but this run built $SHA; refusing to attach to it"
+            echo "the draft $TAG is still pending for $SHA"
+            echo "state=draft" >> "$GITHUB_OUTPUT"
+          else
+            tag_sha="$(tag_commit "$TAG")" || exit 1
+            [ "$tag_sha" = "$SHA" ] \
+              || fail "$TAG is already published and its tag points at ${tag_sha:-nothing}, not at $SHA; this run built $SHA"
+            echo "$TAG is already published at $SHA: another run finished it, and nothing here replaces its packages."
+            echo "state=published" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/download-artifact@v4
+        if: steps.release.outputs.state == 'draft'
         with:
           pattern: native-*
           merge-multiple: true
           path: dist
 
       - name: Verify completeness and identity of every package
+        if: steps.release.outputs.state == 'draft'
         working-directory: dist
         shell: bash
         run: |
@@ -280,15 +379,45 @@ jobs:
           sha256sum --check --strict SHA256SUMS
 
       - name: Attach packages to the draft release
+        if: steps.release.outputs.state == 'draft'
         shell: bash
         run: gh release upload "$TAG" dist/* --clobber
 
       # Last step, so nothing is visible until every check above passed. With
       # --target the tag is created at exactly the commit the packages and the
-      # CI gate were verified against.
+      # CI gate were verified against. GitHub does not move a tag that already
+      # exists, so a tag created since the resolver ran must name the same
+      # commit, or nothing is published.
       - name: Publish the release (this creates the tag)
+        if: steps.release.outputs.state == 'draft'
         shell: bash
         run: |
           set -euo pipefail
+          fail() {
+            echo "ERROR: $*" >&2
+            exit 1
+          }
+          TAG_LOOKUP_ERROR="$(mktemp)"
+
+          # tag_commit <tag>: as in the step above.
+          tag_commit() {
+            local tag="$1" tag_obj tag_type tag_sha
+            if ! tag_obj="$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq '{type: .object.type, sha: .object.sha}' 2>"$TAG_LOOKUP_ERROR")"; then
+              grep -q 'HTTP 404' "$TAG_LOOKUP_ERROR" \
+                || fail "could not look up tag $tag ($(tr -d '\n' <"$TAG_LOOKUP_ERROR")); refusing to publish without it"
+              return 0
+            fi
+            tag_type="$(jq -r .type <<<"$tag_obj")"
+            tag_sha="$(jq -r .sha <<<"$tag_obj")"
+            if [ "$tag_type" = "tag" ]; then
+              tag_sha="$(gh api "repos/$GH_REPO/git/tags/$tag_sha" --jq .object.sha)" \
+                || fail "could not dereference the annotated tag $tag"
+            fi
+            echo "$tag_sha"
+          }
+
+          tag_sha="$(tag_commit "$TAG")" || exit 1
+          [ -z "$tag_sha" ] || [ "$tag_sha" = "$SHA" ] \
+            || fail "tag $TAG points at $tag_sha, not at $SHA; refusing to publish packages built from $SHA under it"
           gh release edit "$TAG" --draft=false --target "$SHA"
           echo "published $TAG at $SHA with complete packages"

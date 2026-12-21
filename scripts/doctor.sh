@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-required_commands=(git just cargo)
+# jq is required: `just test` and `just ci` run the release workflow tests with it.
+required_commands=(git just cargo jq)
 recommended_commands=(age direnv devbox mise pnpm sops)
 missing_required=()
 missing_recommended=()
