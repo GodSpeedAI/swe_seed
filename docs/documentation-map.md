@@ -52,6 +52,7 @@ Step-by-step traces through runtime execution paths with sequence diagrams and s
 | [`workflows/host-projection-and-sync.md`](workflows/host-projection-and-sync.md)                       | Host Projection & Sync | The full cycle of generating host config files, detecting drift, and rolling back snapshots.      | Explanation   |
 | [`workflows/fabricator-product-run.md`](workflows/fabricator-product-run.md)                           | Fabricator Product Run | Tracing the synthesis of a ProductSeed through all 10 semantic chain nodes to a proven prototype. | Explanation   |
 | [`workflows/federation-signing-and-verification.md`](workflows/federation-signing-and-verification.md) | Federation Signing     | Tracing Ed25519 key generation, SOPS decryption, envelope signing, and verification.              | Explanation   |
+| [`workflows/release-and-recovery.md`](workflows/release-and-recovery.md)                               | Release & Recovery     | Draft-first release lifecycle, package verification, CI gate, and recovery for failed runs.       | Explanation   |
 
 ---
 

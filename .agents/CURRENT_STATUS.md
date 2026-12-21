@@ -1,5 +1,30 @@
 # Current Status
 
+Last updated: 2026-12-21
+Note: `.agents/` is non-authoritative scratch (AGENTS.md). Verify against committed sources.
+
+Outcome: GodSpeedAI/swe_seed issue #17 implemented on branch `fix/release-draft-resume-17`
+(worktree `/home/sprime01/projects/_wt/swe-seed-17`). Releases are hidden drafts until their
+packages are complete; any later push to main or a manual dispatch resumes an interrupted
+release; publishing waits for a green `just ci` run on the released commit and creates the tag
+at exactly the release commit.
+
+- `.github/release-please-config.json`: `draft: true` — a release PR merge now creates a DRAFT release.
+- `.github/workflows/release.yml`: new `resolve` step decides fresh / resume / none. Resume finds the single pending `vX.Y.Z` draft via the API and uses its `target_commitish`. `verify_target` refuses non-40-hex SHAs, commits not reachable from the default branch (compare API), and tag/commit mismatches (annotated tags dereferenced). New `ci-gate` job waits up to 35 min for a `ci.yml` success on exactly the release commit (fail-closed). `publish` verifies package completeness + VERSION identity + SHA256SUMS, uploads, then publishes the draft with `--target <sha>` (publishing creates the tag). `gh run rerun --failed` still works: the rerun resolves as a resume. Dispatch is refused on non-default branches. Dead surfaces removed (release-please `created` output; no caller-typed ref anywhere).
+- `scripts/tests/release-workflow.test.sh` (new, executable, wired into `scripts/ci.sh` run_test): extracts the resolve + ci-gate `run:` scripts verbatim from release.yml and tests them against a fixture-serving fake `gh` (`--jq` through real jq; endpoint in `$2`; lowercase `git/ref/tags/<tag>`; no exec of PATH commands). 57 cases plus step-to-YAML output-pairing checks.
+- `docs/workflows/release-and-recovery.md` (new) + `docs/documentation-map.md` row: lifecycle, states, recovery R1-R5.
+
+## Current proof
+
+- `actionlint -no-color -oneline` (1.7.12 + shellcheck): 0 findings on HEAD (a783e87, via temp git worktree) and 0 on the final state.
+- `scripts/tests/release-workflow.test.sh`: 57 pass / 0 fail. RED demonstrated: sabotaged copy (draft filter flipped + one output renamed) -> 18 failures, exit 1.
+- `pnpm exec prettier --check .`: clean.
+- `just ci`: exit 0 (73 test suites ok, includes the new workflow tests). Two pre-existing Rust warnings (`unused import: BundleFacts`, `function identity is never used`) recorded in DEBT.md; no Rust code changed by this work.
+
+## Current next action
+
+Merge the PR when reviewed. The first real release after merge is the first end-to-end exercise of the draft -> packages -> ci-gate -> publish path (release-please draft creation, native uploads, and the tag-creating publish cannot be exercised pre-merge).
+
 Last updated: 2026-07-29
 Note: `.agents/` is non-authoritative scratch (AGENTS.md). Verify against committed sources.
 

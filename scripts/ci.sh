@@ -27,6 +27,8 @@ run_test() {
   cargo test -q
   cargo build --release -q -p swe-seed
   SWE_SEED_BIN=target/release/swe-seed cargo test -q -p swe-seed --test cli_golden
+  # Release workflow step-script tests (resolve / ci-gate against a fake gh).
+  scripts/tests/release-workflow.test.sh
 }
 
 case "$mode" in

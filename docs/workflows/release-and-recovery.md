@@ -1,0 +1,104 @@
+# Workflow: Release & Recovery
+
+How `godspeedai/swe_seed` turns merged changes into a published GitHub Release, and how to recover when a release run fails part-way. The workflow definition is [.github/workflows/release.yml](../../.github/workflows/release.yml); the packaging it calls is [.github/workflows/native-candidate.yml](../../.github/workflows/native-candidate.yml).
+
+---
+
+## 1. Summary
+
+A release is invisible until it is complete. Merging the release-please PR creates a **draft** GitHub Release; the workflow then builds the native packages from exactly the release commit, waits for a green `just ci` run on that same commit, verifies and attaches every package, and only then publishes the draft. Publishing is also what creates the git tag, so the tag can only ever point at a commit whose packages and CI were verified. Nothing is published to crates.io or npm.
+
+A run that fails at any point leaves a hidden draft behind. Any later push to `main`, or a manual dispatch of the Release workflow on `main`, resumes it automatically: the workflow finds the single pending draft, re-verifies its commit, rebuilds the packages, and publishes.
+
+---
+
+## 2. Sequence (fresh release)
+
+1. **Release PR merge**: release-please keeps a release PR open (version bumps in `Cargo.toml`/`Cargo.lock`/manifest). Merging it does not tag anything.
+2. **Draft creation**: the next push to `main` runs `release-please`, which creates a **draft** release (`draft: true` in `.github/release-please-config.json`) named `vX.Y.Z`, pinned to the release PR's merge commit. The draft is invisible to non-maintainers and has no tag yet.
+3. **Resolve**: the workflow verifies the release commit (40-hex SHA, reachable from the default branch, tag/commit identity if the tag already exists) and emits `mode`, `sha`, `tag`, `version` as job outputs.
+4. **Packages**: `native-candidate.yml` is called with `ref: <release sha>`; five native runners build, smoke-test, and upload the archives, `.deb` packages, and `SHA256SUMS` as artifacts.
+5. **CI gate**: in parallel, the workflow waits (up to 35 minutes) for a `ci.yml` run on exactly the release commit to complete, and fails closed unless at least one run succeeded. Because `ci.yml` runs on every push to `main`, the release commit already has such a run.
+6. **Verify and attach**: the `publish` job checks every expected package is present, that each archive/`.deb` carries the released `VERSION`, and that `SHA256SUMS` verifies; then uploads them to the draft.
+7. **Publish (creates the tag)**: `gh release edit <tag> --draft=false --target <sha>` publishes the release and creates the tag at the release commit. This is the last step, so the release becomes public only with complete, verified packages.
+
+---
+
+## 3. Sequence (resume)
+
+When a run does not finish, the draft remains. The next trigger of the Release workflow (a later push to `main`, or `workflow_dispatch` on the default branch) resolves to `resume` mode:
+
+1. List draft releases via the GitHub API and filter to the release grammar `vX.Y.Z` (manual drafts with other tag names are ignored).
+2. If exactly one pending draft exists, take its `target_commitish` as the release commit and run the same verify -> packages -> ci-gate -> publish path as a fresh release.
+3. If zero drafts exist, the run is a no-op. If more than one exists, the run fails closed and lists them; delete or publish the stale drafts first (see Recovery).
+
+There is no caller-typed ref input anywhere: the only commit a run may build is the release commit resolved from release-please or the draft itself.
+
+---
+
+## 4. Recovery procedures
+
+All commands assume `GH_REPO` is set or you are in a checkout.
+
+### R1: A package build or the publish job failed
+
+The release is still a hidden draft. Rerun by dispatching the workflow on the default branch, or just wait for the next push to `main`:
+
+```bash
+gh workflow run release.yml --ref main
+```
+
+### R2: The CI gate failed because `just ci` was red (or cancelled) on the release commit
+
+The gate never publishes without a green CI run on exactly the release commit. Fix forward with a new release PR, or rerun the CI run for that commit, then dispatch as in R1:
+
+```bash
+gh run list --workflow ci.yml --commit <release-sha>
+gh run rerun <run-id> --failed
+gh workflow run release.yml --ref main
+```
+
+### R3: "found N pending draft releases, expected exactly one"
+
+Delete every stale draft you do not intend to finish (a draft has no tag yet, so deleting it leaves nothing else behind), then dispatch as in R1:
+
+```bash
+gh release list --json tagName,isDraft
+gh release delete <tag> --yes
+```
+
+Keep exactly one pending draft for the release you want to complete.
+
+### R4: Abandoning a release
+
+Delete the draft as in R3. The version was already recorded in `.github/release-please-manifest.json`, so release-please will not recreate the draft on its own; recreating a release for the same or a later version is a manual task (create the draft or cut a new release PR).
+
+### R5: `gh run rerun --failed` on the original Release run
+
+Still works and is equivalent to R1: on rerun, `release-please` reports no new release, the resolver finds the pending draft, and the run proceeds in `resume` mode.
+
+---
+
+## 5. States
+
+| State         | Meaning                                                              | Visible publicly | Tag exists |
+| ------------- | -------------------------------------------------------------------- | ---------------- | ---------- |
+| pending draft | Draft `vX.Y.Z` created, packages not yet verified and attached       | no               | no         |
+| published     | Draft published after verify + upload; tag created at release commit | yes              | yes        |
+| none          | No pending draft; Release workflow runs are no-ops                   | n/a              | n/a        |
+
+---
+
+## 6. Guarantees
+
+- A public release always has all packages attached: five native archives (`x86_64`/`aarch64` Linux `.tar.gz`, `x86_64`/`aarch64` macOS `.tar.gz`, `x86_64` Windows `.zip`), two `.deb` packages (`amd64`, `arm64`), and `SHA256SUMS`.
+- Every package was built from the release commit, the one the tag points at.
+- `just ci` (the repo's CI union on Linux) was green on exactly that commit.
+- Failed runs never surface a half-published release; the only visible states are "published complete" and "not visible yet".
+
+---
+
+## 7. Out of scope
+
+- crates.io and npm publishing: intentionally not part of this workflow.
+- Non-Linux `just ci` coverage: the CI gate waits for `ci.yml`, which runs on `ubuntu-latest`; platform coverage comes from the native smoke tests in `native-candidate.yml`.
