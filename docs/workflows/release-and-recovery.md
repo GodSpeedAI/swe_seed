@@ -19,8 +19,8 @@ A run that fails at any point leaves a hidden draft behind. Any later push to `m
 3. **Resolve**: the workflow verifies the release commit (40-hex SHA, reachable from the default branch, tag/commit identity if the tag already exists) and emits `mode`, `sha`, `tag`, `version` as job outputs. It refuses while another draft is already pending (see R3), so an older release is never left behind to be published after a newer one. A lookup GitHub did not answer (the release list, the tag) stops the run: the decision is made on a complete answer or not at all.
 4. **Packages**: `native-candidate.yml` is called with `ref: <release sha>`; five native runners build, smoke-test, and upload the archives, `.deb` packages, and `SHA256SUMS` as artifacts.
 5. **CI gate**: in parallel, the workflow waits (up to 35 minutes) for the `ci.yml` **push** runs on exactly the release commit to complete, and fails closed unless at least one succeeded. Only a push run counts, because it checks out the pushed commit itself; a pull request run with the same head commit checks out a synthetic merge. Because `ci.yml` runs on every push to `main`, the release commit already has such a run.
-6. **Verify and attach**: first the `publish` job checks that the release is still the draft for the release commit. If another run has published it meanwhile and its tag names that commit, the job succeeds without writing anything; any other state is refused. Then it checks every expected package is present, that each archive/`.deb` carries the released `VERSION`, and that `SHA256SUMS` verifies; then uploads them to the draft.
-7. **Publish (creates the tag)**: `gh release edit <tag> --draft=false --target <sha>` publishes the release and creates the tag at the release commit. GitHub does not move a tag that already exists, so a tag created since the resolver ran must name the release commit or nothing is published. This is the last step, so the release becomes public only with complete, verified packages.
+6. **Verify**: first the `publish` job checks that the release is still the draft for the release commit. If another run has published it meanwhile and its tag names that commit, the job succeeds without writing anything; any other state is refused. Then it checks every expected package is present, that each archive/`.deb` carries the released `VERSION`, and that `SHA256SUMS` verifies.
+7. **Attach and publish (creates the tag)**: one last step reads the release and the tag again, immediately before the first write, and refuses unless the release is still the draft for the release commit and the tag is absent or names it. (Only runs of this workflow are serialized with each other; a person or another integration acting on the release in between is caught here.) It attaches the packages with `gh release upload`, then publishes with `gh release edit <tag> --draft=false --target <sha>`, which creates the tag at the release commit. GitHub does not move a tag that already exists, so one created at another commit in the meantime is not published under. The tag is read once more after publication: the run fails, and says so, if the release names another commit than its packages. This is the last step, so the release becomes public only with complete, verified packages.
 
 ---
 
@@ -30,7 +30,7 @@ When a run does not finish, the draft remains. The next trigger of the Release w
 
 1. List draft releases via the GitHub API and filter to the release grammar `vX.Y.Z` (manual drafts with other tag names are ignored).
 2. If exactly one pending draft exists, take its `target_commitish` as the release commit and run the same verify -> packages -> ci-gate -> publish path as a fresh release.
-3. If zero drafts exist, the run is a no-op. If more than one exists, the run fails closed and lists them; delete or publish the stale drafts first (see Recovery).
+3. If zero drafts exist, the run is a no-op. If more than one exists, the run fails closed and lists them. Delete the stale ones (see R3); publishing one by hand would make it public without its packages and without the CI gate.
 
 There is no caller-typed ref input anywhere: the only commit a run may build is the release commit resolved from release-please or the draft itself.
 
@@ -50,7 +50,7 @@ gh workflow run release.yml --ref main
 
 ### R2: The CI gate failed because `just ci` was red (or cancelled) on the release commit
 
-The gate never publishes without a green CI run on exactly the release commit. Fix forward with a new release PR, or rerun the CI run for that commit, then dispatch as in R1:
+The gate never publishes without a green CI run on exactly the release commit. Fix forward with a new release PR, or rerun the CI run for that commit, then dispatch as in R1. A fix-forward has one more step: delete the failed release's draft (as in R3) **before merging the new release PR**. The resolver refuses to start a new release while an older draft is pending (see R3), so merging first leaves both as drafts and the new release's run fails at the resolver:
 
 ```bash
 gh run list --workflow ci.yml --commit <release-sha>
@@ -97,7 +97,8 @@ Both are safe when another run has already published that release in the meantim
 - A public release always has all packages attached: five native archives (`x86_64`/`aarch64` Linux `.tar.gz`, `x86_64`/`aarch64` macOS `.tar.gz`, `x86_64` Windows `.zip`), two `.deb` packages (`amd64`, `arm64`), and `SHA256SUMS`.
 - Every package was built from the release commit, the one the tag points at. A tag that exists and points elsewhere stops the run, in the resolver and again right before publication.
 - `just ci` (the repo's CI union on Linux) was green on exactly that commit, on a run that checked out that commit (a push run).
-- A run writes only to the draft it resolved, for the commit it built. It never replaces the packages of a public release.
+- A run writes only to the draft it resolved, for the commit it built, and reads the release and the tag again in the step that writes. It never replaces the packages of a public release.
+- The run never reports success for a release whose tag names another commit than its packages: the tag is read once more after publication.
 - A lookup GitHub did not answer stops the run. No decision is made on a partial answer: an unreadable release list is not "no draft pending", and an unreadable tag is not "no tag yet".
 - Failed runs never surface a half-published release; the only visible states are "published complete" and "not visible yet".
 

@@ -27,10 +27,23 @@ published at that commit, and checks the tag again right before publishing). `jq
 `just test` and `just ci` now need, is declared in `.mise.toml`, `devbox.json`,
 `scripts/doctor.sh` and the README.
 
+The CodeRabbit review of that commit found the guard passing only a flag while the
+upload and the publication each resolved the tag again later, and the resolver's own
+error text offering to "publish" a stale draft (which would make it public without its
+packages and without the CI gate). Fixed in the third commit: one last step attaches and
+publishes, reading the release and the tag again in the step that writes, and reading the
+tag once more after publication so the run never reports success for a release that names
+another commit than its packages; the resolver and the guide say to delete a stale draft,
+and R2 says to delete a failed release's draft before merging a fix-forward release PR. CI
+on the second commit failed because `jq` declared in `.mise.toml` becomes a mise shim on
+the runner, which cannot run under the test's clean environment: the test now uses the plain
+`jq` of the default PATH when it finds a shim (reproduced locally: 18 pass / 70 fail with a
+broken shim first on PATH, 88 / 0 with the fix).
+
 ## Current proof
 
 - `actionlint -no-color -oneline` (1.7.12 + shellcheck): 0 findings on HEAD (a783e87, via temp git worktree) and 0 on the final state.
-- `scripts/tests/release-workflow.test.sh`: 88 pass / 0 fail over four step scripts (resolve, ci-gate, the publish guard, the publish step); every case asserts the exit status, and a refusal must say why. Six mutations, one per fix, each fail 2 to 8 of the cases written for it and are restored.
+- `scripts/tests/release-workflow.test.sh`: 102 pass / 0 fail over four step scripts (resolve, ci-gate, the publish guard, the attach-and-publish step); every case asserts the exit status, and a refusal must say why. Ten mutations, one per guard, each fail 1 to 10 of the cases written for it and are restored.
 - `pnpm exec prettier --check .`: clean.
 - `just ci`: exit 0 (73 test suites ok, includes the new workflow tests). Two pre-existing Rust warnings (`unused import: BundleFacts`, `function identity is never used`) recorded in DEBT.md; no Rust code changed by this work.
 

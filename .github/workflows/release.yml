@@ -192,7 +192,7 @@ jobs:
               ;;
             *)
               awk -F '\t' '{ print "  " $2 " -> " $1 }' <<<"$draft_lines" >&2
-              fail "found $count pending draft releases, expected exactly one; delete or publish the stale drafts above, then re-run"
+              fail "found $count pending draft releases, expected exactly one; delete the stale drafts above (a draft published by hand gets neither packages nor the CI gate), then re-run"
               ;;
             esac
           fi
@@ -378,17 +378,19 @@ jobs:
           test -s SHA256SUMS || fail "missing SHA256SUMS"
           sha256sum --check --strict SHA256SUMS
 
-      - name: Attach packages to the draft release
-        if: steps.release.outputs.state == 'draft'
-        shell: bash
-        run: gh release upload "$TAG" dist/* --clobber
-
-      # Last step, so nothing is visible until every check above passed. With
-      # --target the tag is created at exactly the commit the packages and the
-      # CI gate were verified against. GitHub does not move a tag that already
-      # exists, so a tag created since the resolver ran must name the same
-      # commit, or nothing is published.
-      - name: Publish the release (this creates the tag)
+      # Last step, so nothing is visible until every check above passed. The
+      # release is read again here, in the step that writes: the guard above
+      # ran before the packages were downloaded and verified, and only runs
+      # of this workflow are serialized with this one, not a person or another
+      # integration acting on the release in between.
+      #
+      # With --target the tag is created at exactly the commit the packages and
+      # the CI gate were verified against. GitHub does not move a tag that
+      # already exists, so one created since must name that commit or nothing
+      # is published; and the tag is read once more after publication, so the
+      # run never reports success for a release that names another commit than
+      # its packages.
+      - name: Attach the packages and publish the release (this creates the tag)
         if: steps.release.outputs.state == 'draft'
         shell: bash
         run: |
@@ -404,7 +406,7 @@ jobs:
             local tag="$1" tag_obj tag_type tag_sha
             if ! tag_obj="$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq '{type: .object.type, sha: .object.sha}' 2>"$TAG_LOOKUP_ERROR")"; then
               grep -q 'HTTP 404' "$TAG_LOOKUP_ERROR" \
-                || fail "could not look up tag $tag ($(tr -d '\n' <"$TAG_LOOKUP_ERROR")); refusing to publish without it"
+                || fail "could not look up tag $tag ($(tr -d '\n' <"$TAG_LOOKUP_ERROR")); refusing to write without it"
               return 0
             fi
             tag_type="$(jq -r .type <<<"$tag_obj")"
@@ -416,8 +418,37 @@ jobs:
             echo "$tag_sha"
           }
 
+          # draft_target: the target commit of the one release named $TAG,
+          # which must still be a draft.
+          draft_target() {
+            local named count
+            named="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+              --jq '.[] | select(.tag_name == env.TAG) | "\(.draft)\t\(.target_commitish)"')" \
+              || fail "could not list the releases of $GH_REPO"
+            count="$(grep -c . <<<"$named" || true)"
+            [ "$count" = 1 ] \
+              || fail "expected exactly one release named $TAG and found $count; see docs/workflows/release-and-recovery.md"
+            [[ "$named" == true$'\t'* ]] \
+              || fail "$TAG is no longer a draft; refusing to replace the packages of a published release"
+            echo "${named#true$'\t'}"
+          }
+
+          # Nothing is written under a tag that names another commit.
+          tag_sha="$(tag_commit "$TAG")" || exit 1
+          [ -z "$tag_sha" ] || [ "$tag_sha" = "$SHA" ] \
+            || fail "tag $TAG points at $tag_sha, not at $SHA; refusing to write packages built from $SHA under it"
+
+          target="$(draft_target)" || exit 1
+          [ "$target" = "$SHA" ] \
+            || fail "the draft $TAG is for commit $target, but this run built $SHA; refusing to attach to it"
+          gh release upload "$TAG" dist/* --clobber
+
           tag_sha="$(tag_commit "$TAG")" || exit 1
           [ -z "$tag_sha" ] || [ "$tag_sha" = "$SHA" ] \
             || fail "tag $TAG points at $tag_sha, not at $SHA; refusing to publish packages built from $SHA under it"
           gh release edit "$TAG" --draft=false --target "$SHA"
+
+          tag_sha="$(tag_commit "$TAG")" || exit 1
+          [ "$tag_sha" = "$SHA" ] \
+            || fail "$TAG was published, but its tag points at ${tag_sha:-nothing}, not at $SHA: the release names another commit than its packages. Turn it back into a draft by hand before anyone installs it."
           echo "published $TAG at $SHA with complete packages"

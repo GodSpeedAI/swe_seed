@@ -22,8 +22,9 @@
 #   publish guard         the release is still the draft for the built commit;
 #                         already published at that commit -> nothing to do;
 #                         anything else refused
-#   publish step          the tag must be absent or at the built commit before
-#                         the release is published
+#   publish step          the release must still be the draft for the built
+#                         commit, and the tag absent or at it, when written;
+#                         the tag is read again after publication
 #   output pairing        keys written to $GITHUB_OUTPUT by resolve == keys
 #                         the workflow YAML reads from the step and passes
 #                         to downstream jobs
@@ -49,6 +50,17 @@ die() {
 
 [ -f "$RELEASE_YML" ] || die "workflow not found: $RELEASE_YML"
 JQ_BIN="$(command -v jq)" || die "jq is required"
+# A shim (mise, asdf) needs its manager's own environment, which the fake gh,
+# run under `env -i`, does not have: a jq found through a shims directory is
+# replaced by the plain binary of the default PATH.
+case "$JQ_BIN" in
+  */shims/jq)
+    shim="$JQ_BIN"
+    JQ_BIN="$(command -v -p jq)" || die "jq is only a shim here ($shim); a plain jq is needed"
+    [ "$JQ_BIN" != "$shim" ] || die "the jq on the default PATH is the shim itself"
+    echo "note: using $JQ_BIN instead of the shim $shim"
+    ;;
+esac
 
 # --- extraction -------------------------------------------------------------
 
@@ -122,6 +134,17 @@ api) shift ;;
 release)
   # gh release <upload|edit> <tag> ...: the call is recorded; nothing is written.
   printf '%s\n' "$*" >>"$FIX/release-calls"
+  # Publishing is what creates the tag, at the target commit. FAKE_TAG_FLIPS_TO
+  # makes it appear at another commit instead, as a writer acting in the
+  # instant of publication would.
+  if [ "$2" = edit ]; then # gh release <edit> <tag> ...
+    tag="$3" at=""
+    while [ "$#" -gt 1 ]; do
+      [ "$1" != --target ] || at="$2"
+      shift
+    done
+    printf '{"object": {"type": "commit", "sha": "%s"}}\n' "${FAKE_TAG_FLIPS_TO:-$at}" >"$FIX/ref-tags/$tag.json"
+  fi
   exit 0
 ;;
 *) die "fake gh only supports: api, release (got: $*)" ;;
@@ -200,7 +223,7 @@ PUBLISH_SH="$WORK/publish.sh"
 extract_run_block '- id: resolve$' >"$RESOLVE_SH"
 extract_run_block '- name: Wait for a green CI run' >"$CIGATE_SH"
 extract_run_block '- name: The release is still the draft this run resolved' >"$GUARD_SH"
-extract_run_block '- name: Publish the release' >"$PUBLISH_SH"
+extract_run_block '- name: Attach the packages and publish the release' >"$PUBLISH_SH"
 for script in "$RESOLVE_SH" "$CIGATE_SH" "$GUARD_SH" "$PUBLISH_SH"; do
   [ -s "$script" ] || die "could not extract a step's run: block (got an empty $script)"
 done
@@ -278,11 +301,15 @@ run_guard() { # <name> [VAR=VAL]...
   shift
   run_step "$GUARD_SH" "guard-$name" TAG=v0.3.0 SHA="$AAAA" "$@"
 }
-run_publish() { # <name> [VAR=VAL]...
+run_publish() { # <name> [VAR=VAL]...  (the working directory holds one package in dist/)
   local name="$1"
   shift
-  run_step "$PUBLISH_SH" "publish-$name" TAG=v0.3.0 SHA="$AAAA" "$@"
+  mkdir -p "$WORK/pub/dist"
+  echo "package" >"$WORK/pub/dist/swe-seed-0.3.0-x86_64-unknown-linux-gnu.tar.gz"
+  (cd "$WORK/pub" && run_step "$PUBLISH_SH" "publish-$name" TAG=v0.3.0 SHA="$AAAA" "$@")
 }
+PUBLISHED="release upload v0.3.0 dist/swe-seed-0.3.0-x86_64-unknown-linux-gnu.tar.gz --clobber
+release edit v0.3.0 --draft=false --target $AAAA"
 
 expect_exit() { # <name> <ok|fail> <words the log must carry>
   local name="$1" want="$2" must="$3" rc
@@ -454,6 +481,8 @@ EOF
 run_resolve resume-two-drafts CREATED=false
 expect_exit resume-two-drafts fail "expected exactly one"
 expect_log resume-two-drafts "v0.4.0"
+# The way out is the gated one: a draft published by hand gets no packages.
+expect_log resume-two-drafts "delete the stale drafts above (a draft published by hand gets neither packages nor the CI gate)"
 
 reset_fixtures
 printf '[{"draft": true, "tag_name": "v0.3.0", "target_commitish": "", "id": 7}]\n' >"$FIX/releases.json"
@@ -643,37 +672,93 @@ run_guard tag-lookup-error
 expect_exit guard-tag-lookup-error fail "could not look up tag v0.3.0"
 
 # --- publish: the step ------------------------------------------------------
+# One step attaches the packages and publishes the release. It reads the
+# release again first: the guard ran before the packages were downloaded and
+# verified, and nothing but this workflow is serialized with this run.
 
 reset_fixtures
+one_release true "$AAAA"
 run_publish creates-the-tag
 expect_exit publish-creates-the-tag ok "published v0.3.0 at $AAAA with complete packages"
-expect_calls publish-creates-the-tag "release edit v0.3.0 --draft=false --target $AAAA"
+expect_calls publish-creates-the-tag "$PUBLISHED"
 
 reset_fixtures
+one_release true "$AAAA"
 fixture_ref_tag v0.3.0 light "$AAAA"
 run_publish tag-already-here
 expect_exit publish-tag-already-here ok "published v0.3.0 at $AAAA with complete packages"
-expect_calls publish-tag-already-here "release edit v0.3.0 --draft=false --target $AAAA"
+expect_calls publish-tag-already-here "$PUBLISHED"
 
 reset_fixtures
+one_release true "$AAAA"
 fixture_ref_tag v0.3.0 annotated "$AAAA"
 run_publish tag-already-here-annotated
 expect_exit publish-tag-already-here-annotated ok "published v0.3.0 at $AAAA with complete packages"
-expect_calls publish-tag-already-here-annotated "release edit v0.3.0 --draft=false --target $AAAA"
+expect_calls publish-tag-already-here-annotated "$PUBLISHED"
 
 # GitHub does not move a tag that exists: publishing under one that points
 # elsewhere would name a commit the packages were not built from.
 reset_fixtures
+one_release true "$AAAA"
 fixture_ref_tag v0.3.0 light "$BBBB"
 run_publish tag-elsewhere
-expect_exit publish-tag-elsewhere fail "tag v0.3.0 points at $BBBB, not at $AAAA; refusing to publish"
+expect_exit publish-tag-elsewhere fail "tag v0.3.0 points at $BBBB, not at $AAAA; refusing to write packages built from $AAAA under it"
 expect_calls publish-tag-elsewhere EMPTY
 
 reset_fixtures
+one_release true "$AAAA"
 touch "$FIX/fail/ref-tags"
 run_publish tag-lookup-error
 expect_exit publish-tag-lookup-error fail "could not look up tag v0.3.0"
 expect_calls publish-tag-lookup-error EMPTY
+
+# Published by someone else between the guard and this step.
+reset_fixtures
+one_release false "$AAAA"
+fixture_ref_tag v0.3.0 light "$AAAA"
+run_publish published-in-the-meantime
+expect_exit publish-published-in-the-meantime fail "is no longer a draft; refusing to replace the packages of a published release"
+expect_calls publish-published-in-the-meantime EMPTY
+
+# Recreated under the same tag for another commit in the same interval.
+reset_fixtures
+one_release true "$BBBB"
+run_publish replaced-for-another-commit
+expect_exit publish-replaced-for-another-commit fail "the draft v0.3.0 is for commit $BBBB, but this run built $AAAA; refusing to attach to it"
+expect_calls publish-replaced-for-another-commit EMPTY
+
+reset_fixtures
+one_release false "$BBBB" v0.2.0
+run_publish gone
+expect_exit publish-gone fail "expected exactly one release named v0.3.0 and found 0"
+expect_calls publish-gone EMPTY
+
+reset_fixtures
+printf '[{"draft": true, "tag_name": "v0.3.0", "target_commitish": "%s", "id": 7}, {"draft": true, "tag_name": "v0.3.0", "target_commitish": "%s", "id": 8}]\n' "$AAAA" "$AAAA" >"$FIX/releases.json"
+run_publish two-releases
+expect_exit publish-two-releases fail "expected exactly one release named v0.3.0 and found 2"
+expect_calls publish-two-releases EMPTY
+
+reset_fixtures
+one_release true "$AAAA"
+touch "$FIX/fail/releases"
+run_publish list-error
+expect_exit publish-list-error fail "could not list the releases"
+expect_calls publish-list-error EMPTY
+
+# A tag created at another commit in the instant of publication: GitHub keeps
+# it, so the publication names another commit than the packages. The run must
+# not call that a success.
+reset_fixtures
+one_release true "$AAAA"
+run_publish tag-moved-at-publication FAKE_TAG_FLIPS_TO="$BBBB"
+expect_exit publish-tag-moved-at-publication fail "was published, but its tag points at $BBBB, not at $AAAA"
+expect_calls publish-tag-moved-at-publication "$PUBLISHED"
+
+reset_fixtures
+one_release true "$AAAA"
+run_publish tag-created-at-publication FAKE_TAG_FLIPS_TO="$AAAA"
+expect_exit publish-tag-created-at-publication ok "published v0.3.0 at $AAAA with complete packages"
 
 # --- output pairing (step -> YAML -> downstream jobs) -----------------------
 
@@ -710,10 +795,10 @@ fi
 
 # The guard's answer is what the writing steps wait on.
 guarded="$(grep -c "steps.release.outputs.state == 'draft'" "$RELEASE_YML")"
-if [ "$guarded" = 4 ]; then # download, verify, upload, publish
+if [ "$guarded" = 3 ]; then # download, verify, attach-and-publish
   note ok "pairing: every writing step runs only on the guard's draft answer"
 else
-  note FAIL "pairing: $guarded steps wait on the guard's answer, expected 4"
+  note FAIL "pairing: $guarded steps wait on the guard's answer, expected 3"
 fi
 
 # --- summary ----------------------------------------------------------------
