@@ -364,10 +364,9 @@ jobs:
             # A tag alone does not say that a run finished: someone may have
             # published the draft by hand before its packages were attached.
             files="$(files_against_list)" || exit 1
-            [[ "$files" == compared* ]] || fail "could not compare the files of $TAG with the list of packages"
-            [[ "$files" != *"missing: "* ]] \
-              || fail "$TAG is already published, but not complete (${files//$'\n'/; }); this run does not write to a public release, see R6 in docs/workflows/release-and-recovery.md"
-            echo "$TAG is already published at $SHA with every package: another run finished it, and nothing here replaces its packages."
+            [ "$files" = compared ] \
+              || fail "$TAG is already published, but does not hold exactly the verified packages (${files//$'\n'/; }); this run does not write to a public release, see R6 in docs/workflows/release-and-recovery.md"
+            echo "$TAG is already published at $SHA with exactly the expected packages: another run finished it, and nothing here replaces its packages."
             echo "state=published" >> "$GITHUB_OUTPUT"
           fi
 

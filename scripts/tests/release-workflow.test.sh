@@ -181,6 +181,10 @@ release)
     api_failure
   fi
   if [ "$2" = edit ]; then # gh release <edit> <tag> ...
+    if [[ " $* " == *" --draft=false "* ]]; then
+      "$JQ" --arg tag "$3" 'map(if .tag_name == $tag then .draft = false else . end)' "$FIX/releases.json" >"$FIX/releases.json.tmp"
+      mv "$FIX/releases.json.tmp" "$FIX/releases.json"
+    fi
     tag="$3" at=""
     while [ "$#" -gt 1 ]; do
       [ "$1" != --target ] || at="$2"
@@ -686,11 +690,12 @@ expect_output guard-published-here-annotated state published
 
 # Published by hand before the packages were attached: the tag is right, the
 # release is not complete, and the run must not call that finished.
-for case in none some unfinished; do
+for case in none some unfinished extra; do
   reset_fixtures
   case "$case" in
     none) one_release false "$AAAA" v0.3.0 "" ;;
     some) one_release false "$AAAA" v0.3.0 "$(grep -v '_arm64.deb$' <<<"$PACKAGES")" ;;
+    extra) one_release false "$AAAA" v0.3.0 "$PACKAGES"$'\nswe-seed-0.3.0-installer.sh' ;;
     unfinished)
       one_release false "$AAAA"
       sed '/_arm64.deb"/,/state/s/"uploaded"/"starter"/' "$FIX/releases.json" >"$FIX/releases.json.tmp"
@@ -699,8 +704,12 @@ for case in none some unfinished; do
   esac
   fixture_ref_tag v0.3.0 light "$AAAA"
   run_guard "published-incomplete-$case"
-  expect_exit "guard-published-incomplete-$case" fail "is already published, but not complete"
-  expect_log "guard-published-incomplete-$case" "swe-seed_0.3.0_arm64.deb"
+  expect_exit "guard-published-incomplete-$case" fail "is already published, but does not hold exactly the verified packages"
+  if [ "$case" = extra ]; then
+    expect_log "guard-published-incomplete-$case" "not verified: swe-seed-0.3.0-installer.sh"
+  else
+    expect_log "guard-published-incomplete-$case" "missing: swe-seed_0.3.0_arm64.deb"
+  fi
   expect_output "guard-published-incomplete-$case" state EMPTY
 done
 
@@ -709,7 +718,7 @@ reset_fixtures
 one_release false "$AAAA"
 fixture_ref_tag v0.3.0 light "$AAAA"
 run_guard published-then-gone FAKE_GONE_AFTER_TAG=1
-expect_exit guard-published-then-gone fail "could not compare the files of v0.3.0"
+expect_exit guard-published-then-gone fail "is already published, but does not hold exactly the verified packages ()"
 expect_output guard-published-then-gone state EMPTY
 
 reset_fixtures
