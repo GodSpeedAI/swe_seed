@@ -97,7 +97,17 @@ SYSBIN="$WORK/jq-bin:/usr/bin:/bin"
 # The files of a complete v0.3.0, as the publish job lists them.
 PACKAGES="$(awk '/^      PACKAGES: \|$/ {on=1; next} on && /^        / {sub(/^        /, ""); print; next} {on=0}' "$RELEASE_YML" \
   | sed 's/\${{ needs\.release-please\.outputs\.version }}/0.3.0/')"
-[ "$(grep -c . <<<"$PACKAGES")" = 8 ] || die "the publish job no longer lists its 8 packages"
+# Written out here as well: a wrong name in the workflow must not become the
+# expectation. These are the names native-candidate.yml gives its artifacts.
+EXPECTED_PACKAGES="SHA256SUMS
+swe-seed-0.3.0-aarch64-apple-darwin.tar.gz
+swe-seed-0.3.0-aarch64-unknown-linux-gnu.tar.gz
+swe-seed-0.3.0-x86_64-apple-darwin.tar.gz
+swe-seed-0.3.0-x86_64-pc-windows-msvc.zip
+swe-seed-0.3.0-x86_64-unknown-linux-gnu.tar.gz
+swe-seed_0.3.0_amd64.deb
+swe-seed_0.3.0_arm64.deb"
+[ "$PACKAGES" = "$EXPECTED_PACKAGES" ] || die "the publish job lists other packages than the build makes: $PACKAGES"
 FIX="$WORK/fix"
 
 cat >"$WORK/bin/gh" <<'FAKE'
@@ -161,6 +171,15 @@ release)
       mv "$FIX/releases.json.tmp" "$FIX/releases.json"
     done
   fi
+  # FAKE_DELETED_ON=<upload|edit>: someone deletes a package right after it.
+  if [ "$2" = "${FAKE_DELETED_ON:-}" ]; then
+    "$JQ" 'map(.assets |= map(select(.name != "SHA256SUMS")))' "$FIX/releases.json" >"$FIX/releases.json.tmp"
+    mv "$FIX/releases.json.tmp" "$FIX/releases.json"
+  fi
+  # FAKE_UPLOAD_FAILS=1: every file arrives, but gh reports a failure.
+  if [ "$2" = upload ] && [ -n "${FAKE_UPLOAD_FAILS:-}" ]; then
+    api_failure
+  fi
   if [ "$2" = edit ]; then # gh release <edit> <tag> ...
     tag="$3" at=""
     while [ "$#" -gt 1 ]; do
@@ -168,6 +187,8 @@ release)
       shift
     done
     printf '{"object": {"type": "commit", "sha": "%s"}}\n' "${FAKE_TAG_FLIPS_TO:-$at}" >"$FIX/ref-tags/$tag.json"
+    # FAKE_PUBLISH_UNCONFIRMED=1: the release is public, but gh reports a failure.
+    [ -z "${FAKE_PUBLISH_UNCONFIRMED:-}" ] || api_failure
   fi
   exit 0
 ;;
@@ -206,6 +227,8 @@ case "$endpoint" in
     exit 1
   fi
   body="$(serve "ref-tags/${endpoint##*/}.json")"
+  # FAKE_GONE_AFTER_TAG=1: someone deletes the release while the tag is read.
+  [ -z "${FAKE_GONE_AFTER_TAG:-}" ] || printf '[]\n' >"$FIX/releases.json"
   ;;
 "repos/$REPO/git/tags/"*)
   body="$(serve "git-tags/${endpoint##*/}.json")"
@@ -591,7 +614,7 @@ expect_exit ci-no-push-run-for-the-commit fail "no green CI run"
 
 reset_fixtures
 ci_runs runs.json '[
- {"path": ".github/workflows/release.yml", "event": "push", "head_sha": "'$AAAA'", "status": "in_progress", "conclusion": null}
+ {"path": ".github/workflows/release.yml", "event": "push", "head_sha": "'$AAAA'", "status": "completed", "conclusion": "success", "html_url": "u/release-green"}
 ]'
 run_cigate filtered
 expect_exit ci-filtered fail "no green CI run"
@@ -676,10 +699,18 @@ for case in none some unfinished; do
   esac
   fixture_ref_tag v0.3.0 light "$AAAA"
   run_guard "published-incomplete-$case"
-  expect_exit "guard-published-incomplete-$case" fail "is already published, but without"
+  expect_exit "guard-published-incomplete-$case" fail "is already published, but not complete"
   expect_log "guard-published-incomplete-$case" "swe-seed_0.3.0_arm64.deb"
   expect_output "guard-published-incomplete-$case" state EMPTY
 done
+
+# Gone between the two listings: nothing was compared, so nothing is finished.
+reset_fixtures
+one_release false "$AAAA"
+fixture_ref_tag v0.3.0 light "$AAAA"
+run_guard published-then-gone FAKE_GONE_AFTER_TAG=1
+expect_exit guard-published-then-gone fail "could not compare the files of v0.3.0"
+expect_output guard-published-then-gone state EMPTY
 
 reset_fixtures
 one_release false "$AAAA"
@@ -757,8 +788,35 @@ expect_calls publish-replaces-an-old-package "$PUBLISHED"
 reset_fixtures
 one_release true "$AAAA" v0.3.0 "swe-seed-0.3.0-installer.sh"
 run_publish holds-an-unverified-file
-expect_exit publish-holds-an-unverified-file fail "> swe-seed-0.3.0-installer.sh (uploaded)"
+expect_exit publish-holds-an-unverified-file fail "not verified: swe-seed-0.3.0-installer.sh (uploaded)"
 expect_calls publish-holds-an-unverified-file "$UPLOADED"
+
+# A failed upload publishes nothing, whatever the draft holds afterwards.
+reset_fixtures
+one_release true "$AAAA"
+run_publish upload-fails FAKE_UPLOAD_FAILS=1
+expect_exit publish-upload-fails fail "nothing was published"
+expect_calls publish-upload-fails "$UPLOADED"
+
+# Published, but GitHub's answer was lost: the run must not say either way.
+reset_fixtures
+one_release true "$AAAA"
+run_publish unconfirmed FAKE_PUBLISH_UNCONFIRMED=1
+expect_exit publish-unconfirmed fail "it may be public already, see R6"
+expect_calls publish-unconfirmed "$PUBLISHED"
+
+# A package deleted by someone else, before and in the instant of publication.
+reset_fixtures
+one_release true "$AAAA"
+run_publish package-deleted-before FAKE_DELETED_ON=upload
+expect_exit publish-package-deleted-before fail "missing: SHA256SUMS (uploaded)); it stays a draft"
+expect_calls publish-package-deleted-before "$UPLOADED"
+
+reset_fixtures
+one_release true "$AAAA"
+run_publish package-deleted-at-publication FAKE_DELETED_ON=edit
+expect_exit publish-package-deleted-at-publication fail "was published, but it does not hold exactly the verified packages"
+expect_calls publish-package-deleted-at-publication "$PUBLISHED"
 
 # GitHub does not move a tag that exists: publishing under one that points
 # elsewhere would name a commit the packages were not built from.
@@ -864,16 +922,19 @@ else
   note FAIL "pairing: observed keys [$written] vs expected [$expected]"
 fi
 
-# The guard's answer is what the writing steps wait on: each of them, by name,
-# and no other step of the job.
+# The guard's answer is what the writing steps wait on. Every step of the job is
+# listed with its condition, so a step added without one is noticed.
 conditions="$(awk '
-  /^  [a-z]/ {job = $1}
+  function flush() {if (step != "") print step ": " (cond == "" ? "always" : cond); step = ""; cond = ""}
+  /^  [a-z]/ {flush(); job = $1}
   job != "publish:" {next}
-  /^      - / {step = $0; sub(/^      - (name|uses): /, "", step)}
-  /^        if: / {sub(/^        if: /, ""); print step ": " $0}
+  /^      - / {flush(); step = $0; sub(/^      - /, "", step); sub(/^(name|uses|run|id): /, "", step)}
+  /^        if: / {cond = $0; sub(/^        if: /, "", cond)}
+  END {flush()}
 ' "$RELEASE_YML")"
 draft="steps.release.outputs.state == 'draft'"
-expected="actions/download-artifact@v4: $draft
+expected="The release is still the draft this run resolved: always
+actions/download-artifact@v4: $draft
 Verify completeness and identity of every package: $draft
 Attach the packages and publish the release (this creates the tag): $draft"
 if [ "$conditions" = "$expected" ]; then

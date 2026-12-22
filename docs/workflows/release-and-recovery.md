@@ -42,7 +42,7 @@ All commands assume `GH_REPO` is set or you are in a checkout.
 
 ### R1: A package build or the publish job failed
 
-The release is still a hidden draft. Rerun by dispatching the workflow on the default branch, or just wait for the next push to `main`:
+The release is still a hidden draft, unless the publish job failed or was interrupted at or after its last write: then look first whether it is public (`gh release view <tag> --json isDraft`), and if it is, follow "Public, but the run did not say ..." in R6. For a draft, rerun by dispatching the workflow on the default branch, or just wait for the next push to `main`:
 
 ```bash
 gh workflow run release.yml --ref main
@@ -76,13 +76,13 @@ Delete the draft as in R3. The version was already recorded in `.github/release-
 ### R5: Rerunning a Release run
 
 - `gh run rerun <run-id> --failed` reruns only the failed jobs. A resolver job that succeeded keeps its answers, so the run finishes the release it resolved, in its original mode; the resolver does not run again.
-- `gh run rerun <run-id>` (all jobs) runs the resolver again: `release-please` reports no new release, and the run proceeds in `resume` mode.
+- `gh run rerun <run-id>` (all jobs) runs the resolver again: `release-please` reports no new release, and the run proceeds in `resume` mode, which looks for a pending draft. If the release is already public there is none: the run succeeds without building, publishing or checking anything, and says nothing about that release.
 
-Both are safe when another run has already published that release in the meantime: the `publish` job finds the release published, checks that its tag names the commit it built and that every package is attached, and succeeds without writing anything. It never replaces the packages of a public release.
+Neither writes to a release that is already public. When the `publish` job runs for one (`--failed`, or a release published while the run was building), it finds the release published, checks that its tag names the commit it built and that every package is attached, and succeeds without writing anything; otherwise it fails (R6). It never replaces the packages of a public release.
 
 ### R6: A release needs repair by hand
 
-Three failures leave a state the workflow does not repair itself. Dispatching as in R1 before the repair does not help.
+Some failures leave a state the workflow does not repair itself. Dispatching as in R1 before the repair does not help.
 
 - **"was published, but its tag points at ..."**: another integration created the tag between the last check and the publication. The release is public under the wrong commit. Hide it first, then settle which commit the tag must name and correct or delete the tag, then dispatch as in R1:
 
@@ -90,8 +90,10 @@ Three failures leave a state the workflow does not repair itself. Dispatching as
   gh release edit <tag> --draft=true
   ```
 
-- **"is already published, but without ..."**: someone published the draft by hand before its packages were attached. Turn it back into a draft with the same command and delete the tag that publication created (`git push origin :refs/tags/<tag>`) if it names the wrong commit, then dispatch as in R1.
-- **"does not hold exactly the verified packages"**: the release is still a draft, and holds a file this workflow did not build, usually because the draft was recreated by hand. Delete that file, then dispatch as in R1:
+- **"was published, but it does not hold exactly the verified packages"**: someone changed the release's files in the instant of publication. Turn it back into a draft with the same command, delete any file marked `not verified` as below, then dispatch as in R1; the run attaches the missing ones again.
+- **Public, but the run did not say `published <tag> at ...`**: the run was interrupted, or GitHub did not answer, after the publication and before its last check. Rerun the failed job: `gh run rerun <run-id> --failed` checks the tag and that every package is attached, and writes nothing. (A new dispatch does not look at a public release.) If GitHub no longer offers that rerun, compare by hand: `gh release view <tag> --json assets` with the list `PACKAGES` in `release.yml`, and `git ls-remote origin "refs/tags/<tag>*"` with the release commit.
+- **"is already published, but not complete ..."**: someone published the draft by hand before its packages were attached. Turn it back into a draft with the same command and delete the tag that publication created (`git push origin :refs/tags/<tag>`) if it names the wrong commit, then dispatch as in R1.
+- **"the draft ... does not hold exactly the verified packages"**: the release is still a draft. For a file marked `missing`, dispatching as in R1 is enough. A file marked `not verified` was not built by this workflow, usually because the draft was recreated by hand. Delete it, then dispatch as in R1:
 
   ```bash
   gh release delete-asset <tag> <file> --yes
@@ -117,7 +119,7 @@ Three failures leave a state the workflow does not repair itself. Dispatching as
 - A run writes only to the draft it resolved, for the commit it built, and reads the release and the tag again in the step that writes. It never replaces the packages of a public release.
 - The run never reports success for a release whose tag names another commit than its packages: the tag is read once more after publication.
 - A lookup GitHub did not answer stops the run. No decision is made on a partial answer: an unreadable release list is not "no draft pending", and an unreadable tag is not "no tag yet".
-- A run that fails before publication leaves the release hidden. One exception makes a failed run's release visible: a tag created by another integration after the last check, in the instant of publication. The run then fails and says so, and the release must be hidden by hand (R6).
+- A run that fails before publication leaves the release hidden. One exception makes a failed run's release visible: someone else creates the tag or changes the release's files after the last check, in the instant of publication. Both are read again after it; the run then fails and says so, and the release must be hidden by hand (R6).
 - A run never reports success for a public release that lacks a package. It compares the names of the attached files; it does not download and verify the files of a release another run published.
 
 ---

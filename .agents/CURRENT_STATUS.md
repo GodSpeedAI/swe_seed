@@ -43,7 +43,7 @@ broken shim first on PATH, 88 / 0 with the fix).
 ## Current proof
 
 - `actionlint -no-color -oneline` (1.7.12 + shellcheck): 0 findings on HEAD (a783e87, via temp git worktree) and 0 on the final state.
-- `scripts/tests/release-workflow.test.sh`: 117 pass / 0 fail over four step scripts (resolve, ci-gate, the publish guard, the attach-and-publish step); every case asserts the exit status, and a refusal must say why. Eleven mutations, one per guard, each fail 1 to 10 of the cases written for it and are restored.
+- `scripts/tests/release-workflow.test.sh`: 127 pass / 0 fail over four step scripts (resolve, ci-gate, the publish guard, the attach-and-publish step); every case asserts the exit status, and a refusal must say why. Eleven mutations, one per guard, each fail 1 to 10 of the cases written for it and are restored.
 - `pnpm exec prettier --check .`: clean.
 - `just ci`: exit 0 (73 test suites ok, includes the new workflow tests). Two pre-existing Rust warnings (`unused import: BundleFacts`, `function identity is never used`) recorded in DEBT.md; no Rust code changed by this work.
 
