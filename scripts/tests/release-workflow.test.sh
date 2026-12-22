@@ -50,13 +50,14 @@ die() {
 
 [ -f "$RELEASE_YML" ] || die "workflow not found: $RELEASE_YML"
 JQ_BIN="$(command -v jq)" || die "jq is required"
-# A shim (mise, asdf) needs its manager's own environment, which the fake gh,
-# run under `env -i`, does not have: a jq found through a shims directory is
-# replaced by the plain binary of the default PATH.
+# A shim (mise, asdf) needs its manager's own environment, which the steps, run
+# under `env -i`, do not have: a jq found through a shims directory is replaced
+# by the binary mise manages, or by the plain one of the default PATH.
 case "$JQ_BIN" in
   */shims/jq)
     shim="$JQ_BIN"
-    JQ_BIN="$(command -v -p jq)" || die "jq is only a shim here ($shim); a plain jq is needed"
+    JQ_BIN="$(mise which jq 2>/dev/null)" || JQ_BIN="$(command -v -p jq)" \
+      || die "jq is only a shim here ($shim); a plain jq is needed"
     [ "$JQ_BIN" != "$shim" ] || die "the jq on the default PATH is the shim itself"
     echo "note: using $JQ_BIN instead of the shim $shim"
     ;;
@@ -88,8 +89,15 @@ extract_run_block() {
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-mkdir -p "$WORK/bin" "$WORK/out" "$WORK/fix"
-SYSBIN="/usr/bin:/bin"
+mkdir -p "$WORK/bin" "$WORK/out" "$WORK/fix" "$WORK/jq-bin"
+# The steps call jq by name, and it may live outside the system directories.
+ln -s "$JQ_BIN" "$WORK/jq-bin/jq"
+SYSBIN="$WORK/jq-bin:/usr/bin:/bin"
+
+# The files of a complete v0.3.0, as the publish job lists them.
+PACKAGES="$(awk '/^      PACKAGES: \|$/ {on=1; next} on && /^        / {sub(/^        /, ""); print; next} {on=0}' "$RELEASE_YML" \
+  | sed 's/\${{ needs\.release-please\.outputs\.version }}/0.3.0/')"
+[ "$(grep -c . <<<"$PACKAGES")" = 8 ] || die "the publish job no longer lists its 8 packages"
 FIX="$WORK/fix"
 
 cat >"$WORK/bin/gh" <<'FAKE'
@@ -140,7 +148,18 @@ release)
   # FAKE_PUBLISHED_ON_UPLOAD=1: someone publishes the release while its
   # packages are being attached.
   if [ "$2" = upload ] && [ -n "${FAKE_PUBLISHED_ON_UPLOAD:-}" ]; then
-    sed -i 's/"draft": true/"draft": false/' "$FIX/releases.json"
+    # Not `sed -i`: BSD sed reads its next argument as a backup suffix.
+    sed 's/"draft": true/"draft": false/' "$FIX/releases.json" >"$FIX/releases.json.tmp"
+    mv "$FIX/releases.json.tmp" "$FIX/releases.json"
+  fi
+  if [ "$2" = upload ]; then # attached, replacing files of the same name
+    for file in "${@:4}"; do
+      [ "$file" != --clobber ] || continue
+      "$JQ" --arg tag "$3" --arg name "${file##*/}" 'map(if .tag_name == $tag
+        then .assets = ([.assets[] | select(.name != $name)] + [{name: $name, state: "uploaded"}]) else . end)' \
+        "$FIX/releases.json" >"$FIX/releases.json.tmp"
+      mv "$FIX/releases.json.tmp" "$FIX/releases.json"
+    done
   fi
   if [ "$2" = edit ]; then # gh release <edit> <tag> ...
     tag="$3" at=""
@@ -304,16 +323,17 @@ run_cigate() { # <name> [VAR=VAL]...
 run_guard() { # <name> [VAR=VAL]...
   local name="$1"
   shift
-  run_step "$GUARD_SH" "guard-$name" TAG=v0.3.0 SHA="$AAAA" "$@"
+  run_step "$GUARD_SH" "guard-$name" TAG=v0.3.0 SHA="$AAAA" PACKAGES="$PACKAGES"$'\n' "$@"
 }
-run_publish() { # <name> [VAR=VAL]...  (the working directory holds one package in dist/)
+run_publish() { # <name> [VAR=VAL]...  (the working directory holds the packages in dist/)
   local name="$1"
   shift
   mkdir -p "$WORK/pub/dist"
-  echo "package" >"$WORK/pub/dist/swe-seed-0.3.0-x86_64-unknown-linux-gnu.tar.gz"
-  (cd "$WORK/pub" && run_step "$PUBLISH_SH" "publish-$name" TAG=v0.3.0 SHA="$AAAA" "$@")
+  while IFS= read -r file; do echo "package" >"$WORK/pub/dist/$file"; done <<<"$PACKAGES"
+  (cd "$WORK/pub" && run_step "$PUBLISH_SH" "publish-$name" TAG=v0.3.0 SHA="$AAAA" PACKAGES="$PACKAGES"$'\n' "$@")
 }
-PUBLISHED="release upload v0.3.0 dist/swe-seed-0.3.0-x86_64-unknown-linux-gnu.tar.gz --clobber
+UPLOADED="release upload v0.3.0 $(LC_ALL=C sort <<<"$PACKAGES" | sed 's,^,dist/,' | tr '\n' ' ')--clobber"
+PUBLISHED="$UPLOADED
 release edit v0.3.0 --draft=false --target $AAAA"
 
 expect_exit() { # <name> <ok|fail> <words the log must carry>
@@ -610,8 +630,13 @@ expect_exit ci-list-error fail "could not list the CI runs"
 # --- publish: the guard -----------------------------------------------------
 
 # One release named v0.3.0 (TAG), built from AAAA (SHA).
-one_release() { # <draft true|false> <target commit> [tag]
-  printf '[{"draft": %s, "tag_name": "%s", "target_commitish": "%s", "id": 7}]\n' "$1" "${3:-v0.3.0}" "$2" >"$FIX/releases.json"
+# A public one holds every package and a draft none, unless files are named.
+one_release() { # <draft true|false> <target commit> [tag] [files, one per line]
+  local files
+  files="$([ "$1" = true ] || printf '%s' "$PACKAGES")"
+  "$JQ_BIN" -n --argjson draft "$1" --arg tag "${3:-v0.3.0}" --arg target "$2" --arg files "${4-$files}" \
+    '[{draft: $draft, tag_name: $tag, target_commitish: $target, id: 7,
+       assets: [$files | split("\n")[] | select(. != "") | {name: ., state: "uploaded"}]}]' >"$FIX/releases.json"
 }
 
 reset_fixtures
@@ -635,6 +660,26 @@ fixture_ref_tag v0.3.0 annotated "$AAAA"
 run_guard published-here-annotated
 expect_exit guard-published-here-annotated ok "another run finished it"
 expect_output guard-published-here-annotated state published
+
+# Published by hand before the packages were attached: the tag is right, the
+# release is not complete, and the run must not call that finished.
+for case in none some unfinished; do
+  reset_fixtures
+  case "$case" in
+    none) one_release false "$AAAA" v0.3.0 "" ;;
+    some) one_release false "$AAAA" v0.3.0 "$(grep -v '_arm64.deb$' <<<"$PACKAGES")" ;;
+    unfinished)
+      one_release false "$AAAA"
+      sed '/_arm64.deb"/,/state/s/"uploaded"/"starter"/' "$FIX/releases.json" >"$FIX/releases.json.tmp"
+      mv "$FIX/releases.json.tmp" "$FIX/releases.json"
+      ;;
+  esac
+  fixture_ref_tag v0.3.0 light "$AAAA"
+  run_guard "published-incomplete-$case"
+  expect_exit "guard-published-incomplete-$case" fail "is already published, but without"
+  expect_log "guard-published-incomplete-$case" "swe-seed_0.3.0_arm64.deb"
+  expect_output "guard-published-incomplete-$case" state EMPTY
+done
 
 reset_fixtures
 one_release false "$AAAA"
@@ -701,6 +746,20 @@ run_publish tag-already-here-annotated
 expect_exit publish-tag-already-here-annotated ok "published v0.3.0 at $AAAA with complete packages"
 expect_calls publish-tag-already-here-annotated "$PUBLISHED"
 
+# A draft that held a file of the same name: it is replaced. One that held a
+# file nobody verified stays a draft.
+reset_fixtures
+one_release true "$AAAA" v0.3.0 "SHA256SUMS"
+run_publish replaces-an-old-package
+expect_exit publish-replaces-an-old-package ok "published v0.3.0 at $AAAA with complete packages"
+expect_calls publish-replaces-an-old-package "$PUBLISHED"
+
+reset_fixtures
+one_release true "$AAAA" v0.3.0 "swe-seed-0.3.0-installer.sh"
+run_publish holds-an-unverified-file
+expect_exit publish-holds-an-unverified-file fail "> swe-seed-0.3.0-installer.sh (uploaded)"
+expect_calls publish-holds-an-unverified-file "$UPLOADED"
+
 # GitHub does not move a tag that exists: publishing under one that points
 # elsewhere would name a commit the packages were not built from.
 reset_fixtures
@@ -756,7 +815,7 @@ reset_fixtures
 one_release true "$AAAA"
 run_publish published-during-the-upload FAKE_PUBLISHED_ON_UPLOAD=1
 expect_exit publish-published-during-the-upload fail "is no longer a draft; refusing to replace the packages of a published release"
-expect_calls publish-published-during-the-upload "release upload v0.3.0 dist/swe-seed-0.3.0-x86_64-unknown-linux-gnu.tar.gz --clobber"
+expect_calls publish-published-during-the-upload "$UPLOADED"
 
 # A tag created at another commit in the instant of publication: GitHub keeps
 # it, so the publication names another commit than the packages. The run must
@@ -805,12 +864,22 @@ else
   note FAIL "pairing: observed keys [$written] vs expected [$expected]"
 fi
 
-# The guard's answer is what the writing steps wait on.
-guarded="$(grep -c "steps.release.outputs.state == 'draft'" "$RELEASE_YML")"
-if [ "$guarded" = 3 ]; then # download, verify, attach-and-publish
+# The guard's answer is what the writing steps wait on: each of them, by name,
+# and no other step of the job.
+conditions="$(awk '
+  /^  [a-z]/ {job = $1}
+  job != "publish:" {next}
+  /^      - / {step = $0; sub(/^      - (name|uses): /, "", step)}
+  /^        if: / {sub(/^        if: /, ""); print step ": " $0}
+' "$RELEASE_YML")"
+draft="steps.release.outputs.state == 'draft'"
+expected="actions/download-artifact@v4: $draft
+Verify completeness and identity of every package: $draft
+Attach the packages and publish the release (this creates the tag): $draft"
+if [ "$conditions" = "$expected" ]; then
   note ok "pairing: every writing step runs only on the guard's draft answer"
 else
-  note FAIL "pairing: $guarded steps wait on the guard's answer, expected 3"
+  note FAIL "pairing: the conditions of the publish steps are [$conditions], expected [$expected]"
 fi
 
 # --- summary ----------------------------------------------------------------

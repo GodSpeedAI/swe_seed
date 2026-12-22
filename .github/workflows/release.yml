@@ -284,6 +284,16 @@ jobs:
       SHA: ${{ needs.release-please.outputs.sha }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      # The files of a complete release: these and no others are published.
+      PACKAGES: |
+        SHA256SUMS
+        swe-seed-${{ needs.release-please.outputs.version }}-aarch64-apple-darwin.tar.gz
+        swe-seed-${{ needs.release-please.outputs.version }}-aarch64-unknown-linux-gnu.tar.gz
+        swe-seed-${{ needs.release-please.outputs.version }}-x86_64-apple-darwin.tar.gz
+        swe-seed-${{ needs.release-please.outputs.version }}-x86_64-pc-windows-msvc.zip
+        swe-seed-${{ needs.release-please.outputs.version }}-x86_64-unknown-linux-gnu.tar.gz
+        swe-seed_${{ needs.release-please.outputs.version }}_amd64.deb
+        swe-seed_${{ needs.release-please.outputs.version }}_arm64.deb
     steps:
       # The release is written only if it is still the draft this run
       # resolved, for the commit this run built. Another run may have
@@ -338,7 +348,15 @@ jobs:
             tag_sha="$(tag_commit "$TAG")" || exit 1
             [ "$tag_sha" = "$SHA" ] \
               || fail "$TAG is already published and its tag points at ${tag_sha:-nothing}, not at $SHA; this run built $SHA"
-            echo "$TAG is already published at $SHA: another run finished it, and nothing here replaces its packages."
+            # A tag alone does not say that a run finished: someone may have
+            # published the draft by hand before its packages were attached.
+            attached="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+              --jq '.[] | select(.tag_name == env.TAG) | .assets[] | select(.state == "uploaded") | .name')" \
+              || fail "could not list the files of $TAG"
+            missing="$(grep -vxF -f <(printf '%s\n' "$attached") <<<"${PACKAGES%$'\n'}" || true)"
+            [ -z "$missing" ] \
+              || fail "$TAG is already published, but without $(tr '\n' ' ' <<<"$missing"); this run does not write to a public release, see R6 in docs/workflows/release-and-recovery.md"
+            echo "$TAG is already published at $SHA with every package: another run finished it, and nothing here replaces its packages."
             echo "state=published" >> "$GITHUB_OUTPUT"
           fi
 
@@ -450,6 +468,14 @@ jobs:
           tag_sha="$(tag_commit "$TAG")" || exit 1
           [ -z "$tag_sha" ] || [ "$tag_sha" = "$SHA" ] \
             || fail "tag $TAG points at $tag_sha, not at $SHA; refusing to publish packages built from $SHA under it"
+          # The draft may have held files before this run (one recreated by
+          # hand, for example), and nobody verified those.
+          attached="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == env.TAG) | .assets[] | "\(.name) (\(.state))"')" \
+            || fail "could not list the files of $TAG"
+          difference="$(diff <(LC_ALL=C sort <<<"${PACKAGES%$'\n'}" | sed 's/$/ (uploaded)/') <(LC_ALL=C sort <<<"$attached") | grep '^[<>]' || true)"
+          [ -z "$difference" ] \
+            || fail "the draft $TAG does not hold exactly the verified packages (< missing, > not verified): $(tr '\n' ' ' <<<"$difference"); it stays a draft, see R6 in docs/workflows/release-and-recovery.md"
           gh release edit "$TAG" --draft=false --target "$SHA"
 
           tag_sha="$(tag_commit "$TAG")" || exit 1
