@@ -1,5 +1,56 @@
 # Current Status
 
+Last updated: 2026-12-21
+Note: `.agents/` is non-authoritative scratch (AGENTS.md). Verify against committed sources.
+
+Outcome: GodSpeedAI/swe_seed issue #17 implemented on branch `fix/release-draft-resume-17`
+(worktree `/home/sprime01/projects/_wt/swe-seed-17`). Releases are hidden drafts until their
+packages are complete; any later push to main or a manual dispatch resumes an interrupted
+release; publishing waits for a green `just ci` run on the released commit and creates the tag
+at exactly the release commit.
+
+- `.github/release-please-config.json`: `draft: true` — a release PR merge now creates a DRAFT release.
+- `.github/workflows/release.yml`: new `resolve` step decides fresh / resume / none. Resume finds the single pending `vX.Y.Z` draft via the API and uses its `target_commitish`. `verify_target` refuses non-40-hex SHAs, commits not reachable from the default branch (compare API), and tag/commit mismatches (annotated tags dereferenced). New `ci-gate` job waits up to 35 min for a `ci.yml` success on exactly the release commit (fail-closed). `publish` verifies package completeness + VERSION identity + SHA256SUMS, uploads, then publishes the draft with `--target <sha>` (publishing creates the tag). `gh run rerun --failed` still works: the rerun resolves as a resume. Dispatch is refused on non-default branches. Dead surfaces removed (release-please `created` output; no caller-typed ref anywhere).
+- `scripts/tests/release-workflow.test.sh` (new, executable, wired into `scripts/ci.sh` run_test): extracts the resolve + ci-gate `run:` scripts verbatim from release.yml and tests them against a fixture-serving fake `gh` (`--jq` through real jq; endpoint in `$2`; lowercase `git/ref/tags/<tag>`; no exec of PATH commands). 57 cases plus step-to-YAML output-pairing checks.
+- `docs/workflows/release-and-recovery.md` (new) + `docs/documentation-map.md` row: lifecycle, states, recovery R1-R5.
+
+CodeRabbit review of the first commit, read and answered on PR #23; five valid findings, fixed in
+the second commit. A failed release listing read as "no draft pending" and a failed tag lookup as
+"no tag yet" (both now stop the run). The CI gate accepted a `pull_request` run whose head is the
+release commit, which checks out a synthetic merge (only push runs count now). A fresh release
+ignored an older pending draft, which a later run would then publish out of order (the resolver
+refuses while another draft is pending). The publish job wrote to whatever release carried the
+tag, so a rerun of an older run could replace the packages of a release another run had
+published, and a tag created since the resolver ran was not checked (the job now requires the
+release to be the draft for the built commit, succeeds without writing when it is already
+published at that commit, and checks the tag again right before publishing). `jq`, which
+`just test` and `just ci` now need, is declared in `.mise.toml`, `devbox.json`,
+`scripts/doctor.sh` and the README.
+
+The CodeRabbit review of that commit found the guard passing only a flag while the
+upload and the publication each resolved the tag again later, and the resolver's own
+error text offering to "publish" a stale draft (which would make it public without its
+packages and without the CI gate). Fixed in the third commit: one last step attaches and
+publishes, reading the release and the tag again in the step that writes, and reading the
+tag once more after publication so the run never reports success for a release that names
+another commit than its packages (the release is read once more right before the publication, in a fourth commit); the resolver and the guide say to delete a stale draft,
+and R2 says to delete a failed release's draft before merging a fix-forward release PR. CI
+on the second commit failed because `jq` declared in `.mise.toml` becomes a mise shim on
+the runner, which cannot run under the test's clean environment: the test now uses the plain
+`jq` of the default PATH when it finds a shim (reproduced locally: 18 pass / 70 fail with a
+broken shim first on PATH, 88 / 0 with the fix).
+
+## Current proof
+
+- `actionlint -no-color -oneline` (1.7.12 + shellcheck): 0 findings on HEAD (a783e87, via temp git worktree) and 0 on the final state.
+- `scripts/tests/release-workflow.test.sh`: 130 pass / 0 fail over four step scripts (resolve, ci-gate, the publish guard, the attach-and-publish step); every case asserts the exit status, and a refusal must say why. Eleven mutations, one per guard, each fail 1 to 10 of the cases written for it and are restored.
+- `pnpm exec prettier --check .`: clean.
+- `just ci`: exit 0 (73 test suites ok, includes the new workflow tests). Two pre-existing Rust warnings (`unused import: BundleFacts`, `function identity is never used`) recorded in DEBT.md; no Rust code changed by this work.
+
+## Current next action
+
+Merge the PR when reviewed. The first real release after merge is the first end-to-end exercise of the draft -> packages -> ci-gate -> publish path (release-please draft creation, native uploads, and the tag-creating publish cannot be exercised pre-merge).
+
 Last updated: 2026-07-29
 Note: `.agents/` is non-authoritative scratch (AGENTS.md). Verify against committed sources.
 

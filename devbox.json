@@ -5,6 +5,7 @@
     "direnv@latest",
     "git@latest",
     "just@latest",
+    "jq@latest",
     "nodejs@22",
     "pnpm@latest",
     "python@3.12",

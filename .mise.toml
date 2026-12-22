@@ -3,6 +3,8 @@ node = "22"
 "npm:cline" = "latest"
 python = "3.12"
 uv = "latest"
+# scripts/tests/release-workflow.test.sh, run by `just test` and `just ci`
+jq = "latest"
 
 [env]
 _.file = ".env"

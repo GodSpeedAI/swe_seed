@@ -1,12 +1,27 @@
 name: Release
 
-# release-please keeps a release PR open. Merging it tags the version, and the
-# native packages built from that same commit are attached to the GitHub Release.
-# Nothing is published to crates.io.
+# release-please keeps a release PR open. Merging it creates a DRAFT GitHub
+# Release pinned to the release commit. The packages are then built from that
+# exact commit, gated on a green `just ci` run for the same commit, verified
+# for completeness, attached to the draft, and only then the draft is
+# published (publishing is also what creates the tag). Until that last step
+# the release is invisible, so a failed build never leaves a visible version
+# without packages. Nothing is published to crates.io.
+#
+# A release that failed mid-way stays a hidden draft. Any later push to main,
+# or a manual "Run workflow" dispatch of this workflow on main, completes it:
+# the workflow looks up the single pending draft through the GitHub API,
+# verifies its target commit is on main, and runs the same
+# package -> gate -> publish path. There is no caller-typed ref input; the
+# only commit a run may build is the release commit itself. Before anything
+# is written, the release must still be that draft, for that commit; a run
+# that finds it already published by another run succeeds without touching it.
+# See docs/workflows/release-and-recovery.md for the recovery procedures.
 
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,34 +35,245 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
+      # contents: write is also what lets the GITHUB_TOKEN see draft releases
+      # in the resolve step ("Only users with push access will receive
+      # listings for draft releases", GitHub REST docs for List releases).
       contents: write
       pull-requests: write
       issues: write
     outputs:
-      created: ${{ steps.release.outputs.release_created }}
-      tag: ${{ steps.release.outputs.tag_name }}
-      version: ${{ steps.release.outputs.version }}
-      sha: ${{ steps.release.outputs.sha }}
+      mode: ${{ steps.resolve.outputs.mode }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      REF_NAME: ${{ github.ref_name }}
     steps:
+      - name: Refuse dispatches from non-default branches
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          default_branch="$(gh api "repos/$GH_REPO" --jq .default_branch)"
+          if [ "$REF_NAME" != "$default_branch" ]; then
+            echo "ERROR: run this workflow from the default branch ($default_branch) only" >&2
+            exit 1
+          fi
+
       - id: release
+        if: github.event_name == 'push'
         uses: googleapis/release-please-action@v4
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           config-file: .github/release-please-config.json
           manifest-file: .github/release-please-manifest.json
 
+      # Decide what this run does next. Two modes reach the package -> gate ->
+      # publish path, and both end up with exactly one verified commit:
+      #
+      # fresh  (push, release_created=true): release-please just created the
+      #   draft; its `sha` output is the commit recorded as the draft's
+      #   target_commitish (release-please passes it to the release API).
+      # resume (any later push, or a dispatch): look up pending draft releases
+      #   through the GitHub API and take their target_commitish. There is no
+      #   user-typed ref anywhere; the commit is verified before any checkout.
+      # none: nothing pending; downstream jobs are skipped.
+      - id: resolve
+        env:
+          CREATED: ${{ steps.release.outputs.release_created }}
+          SHA_OUT: ${{ steps.release.outputs.sha }}
+          TAG_OUT: ${{ steps.release.outputs.tag_name }}
+          VERSION_OUT: ${{ steps.release.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "ERROR: $*" >&2
+            exit 1
+          }
+
+          DEFAULT_BRANCH="$(gh api "repos/$GH_REPO" --jq .default_branch)"
+          TAG_LOOKUP_ERROR="$(mktemp)"
+
+          # compare_status <sha>: GitHub compare status of
+          # "<default-branch>...<sha>":
+          #   behind    -> sha is an ancestor of the default branch
+          #   identical -> sha is the default branch head
+          # anything else (diverged, ahead, missing) is not buildable.
+          compare_status() {
+            gh api "repos/$GH_REPO/compare/$DEFAULT_BRANCH...$1" --jq .status 2>/dev/null || echo missing
+          }
+
+          # pending_drafts: the draft releases whose tag is vX.Y.Z, one per
+          # line as <target commit> TAB <tag> TAB <id>. Anything else (manual
+          # drafts, other tag grammars) is not this pipeline's business.
+          # Pagination-safe: jq runs per page.
+          pending_drafts() {
+            gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+              --jq '.[] | select(.draft == true and (.tag_name | test("^v[0-9]+[.][0-9]+[.][0-9]+$"))) | "\(.target_commitish)\t\(.tag_name)\t\(.id)"'
+          }
+
+          # tag_commit <tag>: the commit the tag points at (annotated tags are
+          # dereferenced), or nothing when GitHub confirms there is no such
+          # ref. Any other outcome of the lookup stops the run: a ref GitHub
+          # could not read is not a missing tag.
+          tag_commit() {
+            local tag="$1" tag_obj tag_type tag_sha
+            if ! tag_obj="$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq '{type: .object.type, sha: .object.sha}' 2>"$TAG_LOOKUP_ERROR")"; then
+              grep -q 'HTTP 404' "$TAG_LOOKUP_ERROR" \
+                || fail "could not look up tag $tag ($(tr -d '\n' <"$TAG_LOOKUP_ERROR")); refusing to decide without it"
+              return 0
+            fi
+            tag_type="$(jq -r .type <<<"$tag_obj")"
+            tag_sha="$(jq -r .sha <<<"$tag_obj")"
+            if [ "$tag_type" = "tag" ]; then
+              tag_sha="$(gh api "repos/$GH_REPO/git/tags/$tag_sha" --jq .object.sha)" \
+                || fail "could not dereference the annotated tag $tag"
+            fi
+            echo "$tag_sha"
+          }
+
+          # verify_target <sha> <tag>: identity checks shared by the fresh and
+          # resume paths. Every downstream checkout builds this commit and
+          # nothing else.
+          verify_target() {
+            local sha="$1" tag="$2" status tag_sha
+            echo "$sha" | grep -Eq '^[0-9a-f]{40}$' \
+              || fail "target commit '$sha' is not a full 40-hex commit SHA; refusing to build"
+            status="$(compare_status "$sha")"
+            case "$status" in
+            behind | identical) ;;
+            *) fail "target commit $sha is not reachable from $DEFAULT_BRANCH (compare status: $status); refusing to build" ;;
+            esac
+            # If the tag already exists it must point at exactly this commit.
+            tag_sha="$(tag_commit "$tag")" || exit 1
+            if [ -n "$tag_sha" ]; then
+              [ "$tag_sha" = "$sha" ] \
+                || fail "tag $tag already exists at $tag_sha, not at $sha; refusing to publish mismatched packages"
+              echo "tag $tag already exists at the expected commit"
+            else
+              echo "tag $tag does not exist yet (it is created when the draft is published)"
+            fi
+          }
+
+          draft_lines="$(pending_drafts)" \
+            || fail "could not list the releases of $GH_REPO; refusing to decide on an incomplete list"
+
+          if [ "$CREATED" = "true" ]; then
+            MODE=fresh
+            SHA="$SHA_OUT"
+            TAG="$TAG_OUT"
+            VERSION="$VERSION_OUT"
+            echo "release-please created draft release $TAG for $SHA"
+            # A draft may already be pending from a release that never
+            # finished. Publishing this one would leave it behind, and a later
+            # run would then publish that older version after this one.
+            others="$(awk -F '\t' -v tag="$TAG" '$2 != tag && length($0)' <<<"$draft_lines")"
+            if [ -n "$others" ]; then
+              awk -F '\t' '{ print "  " $2 " -> " $1 }' <<<"$others" >&2
+              fail "another pending draft release exists besides $TAG; finish or delete it first (see docs/workflows/release-and-recovery.md)"
+            fi
+          else
+            # Resume: exactly one pending draft. The decision is made on the
+            # whole list or not at all (a failed listing stopped the run above).
+            count="$(grep -c . <<<"$draft_lines" || true)"
+            case "$count" in
+            0)
+              echo "no pending draft release: nothing to do"
+              MODE=none
+              ;;
+            1)
+              read -r SHA TAG RELID <<<"$draft_lines"
+              VERSION="${TAG#v}"
+              MODE=resume
+              echo "resuming draft release $TAG (id $RELID) for commit $SHA"
+              ;;
+            *)
+              awk -F '\t' '{ print "  " $2 " -> " $1 }' <<<"$draft_lines" >&2
+              fail "found $count pending draft releases, expected exactly one; delete the stale drafts above (a draft published by hand gets neither packages nor the CI gate), then re-run"
+              ;;
+            esac
+          fi
+
+          if [ "$MODE" != "none" ]; then
+            verify_target "$SHA" "$TAG"
+          fi
+
+          {
+            echo "mode=$MODE"
+            echo "sha=${SHA:-}"
+            echo "tag=${TAG:-}"
+            echo "version=${VERSION:-}"
+          } >> "$GITHUB_OUTPUT"
+
   packages:
     needs: release-please
-    if: needs.release-please.outputs.created == 'true'
+    if: needs.release-please.outputs.mode != 'none'
     uses: ./.github/workflows/native-candidate.yml
     with:
-      # The released commit, which is not this run's commit when an earlier run failed to create the release.
+      # The release commit, obtained from release-please (fresh) or the draft
+      # release (resume) and verified against the default branch above.
       ref: ${{ needs.release-please.outputs.sha }}
     permissions:
       contents: read
 
+  ci-gate:
+    name: CI on the release commit
+    needs: release-please
+    if: needs.release-please.outputs.mode != 'none'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SHA: ${{ needs.release-please.outputs.sha }}
+    steps:
+      - name: Wait for a green CI run on the release commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "ERROR: $*" >&2
+            exit 1
+          }
+          deadline=$(( $(date +%s) + 35 * 60 ))
+          # CI (ci.yml) runs on every push to main, so the release commit has
+          # a CI run; this run starts alongside it. Wait until every run for
+          # exactly this commit has completed, then require at least one
+          # success. Fail closed on failure, cancellation, or no run at all.
+          # Only a push run counts: it checks out the pushed commit itself.
+          # A pull request run with the same head SHA (the release commit as
+          # the head of some open PR) checks out a synthetic merge instead,
+          # so its result says nothing about the release commit.
+          while :; do
+            runs="$(gh api "repos/$GH_REPO/actions/runs?head_sha=$SHA&per_page=100" \
+              --jq '[.workflow_runs[] | select(.path == ".github/workflows/ci.yml" and .event == "push")]')" \
+              || fail "could not list the CI runs of $SHA"
+            total="$(jq length <<<"$runs")"
+            completed="$(jq '[.[] | select(.status == "completed")] | length' <<<"$runs")"
+            succeeded="$(jq '[.[] | select(.status == "completed" and .conclusion == "success")] | length' <<<"$runs")"
+            if [ "$total" -gt 0 ] && [ "$completed" -eq "$total" ]; then
+              if [ "$succeeded" -gt 0 ]; then
+                echo "CI succeeded on the release commit $SHA ($succeeded/$total completed run(s))"
+                exit 0
+              fi
+              jq -r '.[] | "  \(.conclusion)  \(.html_url)"' <<<"$runs" >&2
+              fail "CI did not succeed on the release commit $SHA; see docs/workflows/release-and-recovery.md"
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              jq -r '.[] | "  \(.status)/\(.conclusion)  \(.html_url)"' <<<"$runs" >&2
+              fail "no green CI run for $SHA within 35 minutes ($total run(s) found, $completed completed); see docs/workflows/release-and-recovery.md"
+            fi
+            echo "waiting for CI on $SHA ($completed/$total completed)"
+            sleep 30
+          done
+
   publish:
-    needs: [release-please, packages]
+    needs: [release-please, packages, ci-gate]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -55,26 +281,229 @@ jobs:
     env:
       TAG: ${{ needs.release-please.outputs.tag }}
       VERSION: ${{ needs.release-please.outputs.version }}
+      SHA: ${{ needs.release-please.outputs.sha }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      # The files of a complete release: these and no others are published.
+      PACKAGES: |
+        SHA256SUMS
+        swe-seed-${{ needs.release-please.outputs.version }}-aarch64-apple-darwin.tar.gz
+        swe-seed-${{ needs.release-please.outputs.version }}-aarch64-unknown-linux-gnu.tar.gz
+        swe-seed-${{ needs.release-please.outputs.version }}-x86_64-apple-darwin.tar.gz
+        swe-seed-${{ needs.release-please.outputs.version }}-x86_64-pc-windows-msvc.zip
+        swe-seed-${{ needs.release-please.outputs.version }}-x86_64-unknown-linux-gnu.tar.gz
+        swe-seed_${{ needs.release-please.outputs.version }}_amd64.deb
+        swe-seed_${{ needs.release-please.outputs.version }}_arm64.deb
     steps:
+      # The release is written only if it is still the draft this run
+      # resolved, for the commit this run built. Another run may have
+      # finished that draft while this one waited (a rerun of failed jobs
+      # keeps the resolver's answers), and nothing here may replace the
+      # packages of a public release.
+      - name: The release is still the draft this run resolved
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "ERROR: $*" >&2
+            exit 1
+          }
+          TAG_LOOKUP_ERROR="$(mktemp)"
+
+          # tag_commit <tag>: the commit the tag points at (annotated tags are
+          # dereferenced), or nothing when GitHub confirms there is no such
+          # ref. Any other outcome of the lookup stops the run.
+          tag_commit() {
+            local tag="$1" tag_obj tag_type tag_sha
+            if ! tag_obj="$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq '{type: .object.type, sha: .object.sha}' 2>"$TAG_LOOKUP_ERROR")"; then
+              grep -q 'HTTP 404' "$TAG_LOOKUP_ERROR" \
+                || fail "could not look up tag $tag ($(tr -d '\n' <"$TAG_LOOKUP_ERROR")); refusing to decide without it"
+              return 0
+            fi
+            tag_type="$(jq -r .type <<<"$tag_obj")"
+            tag_sha="$(jq -r .sha <<<"$tag_obj")"
+            if [ "$tag_type" = "tag" ]; then
+              tag_sha="$(gh api "repos/$GH_REPO/git/tags/$tag_sha" --jq .object.sha)" \
+                || fail "could not dereference the annotated tag $tag"
+            fi
+            echo "$tag_sha"
+          }
+
+          # files_against_list: "compared", then one line for each package that is
+          # missing or not fully uploaded and each file nobody verified. Without
+          # "compared" nothing was compared, and the answer is not to be used.
+          files_against_list() {
+            # shellcheck disable=SC2016 # $have and $want are jq's
+            gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '
+              .[] | select(.tag_name == env.TAG)
+              | [.assets[] | "\(.name) (\(.state))"] as $have
+              | (env.PACKAGES | split("\n") | map(select(. != "") + " (uploaded)")) as $want
+              | "compared", (($want - $have)[] | "missing: " + .), (($have - $want)[] | "not verified: " + .)' \
+              || fail "could not list the files of $TAG"
+          }
+
+          # One line per release named $TAG: <is a draft> TAB <target commit>.
+          named="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == env.TAG) | "\(.draft)\t\(.target_commitish)"')" \
+            || fail "could not list the releases of $GH_REPO"
+          count="$(grep -c . <<<"$named" || true)"
+          [ "$count" = 1 ] \
+            || fail "expected exactly one release named $TAG and found $count; see docs/workflows/release-and-recovery.md"
+          IFS=$'\t' read -r draft target <<<"$named"
+
+          if [ "$draft" = true ]; then
+            [ "$target" = "$SHA" ] \
+              || fail "the draft $TAG is for commit $target, but this run built $SHA; refusing to attach to it"
+            echo "the draft $TAG is still pending for $SHA"
+            echo "state=draft" >> "$GITHUB_OUTPUT"
+          else
+            tag_sha="$(tag_commit "$TAG")" || exit 1
+            [ "$tag_sha" = "$SHA" ] \
+              || fail "$TAG is already published and its tag points at ${tag_sha:-nothing}, not at $SHA; this run built $SHA"
+            # A tag alone does not say that a run finished: someone may have
+            # published the draft by hand before its packages were attached.
+            files="$(files_against_list)" || exit 1
+            [ "$files" = compared ] \
+              || fail "$TAG is already published, but does not hold exactly the verified packages (${files//$'\n'/; }); this run does not write to a public release, see R6 in docs/workflows/release-and-recovery.md"
+            echo "$TAG is already published at $SHA with exactly the expected packages: another run finished it, and nothing here replaces its packages."
+            echo "state=published" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/download-artifact@v4
+        if: steps.release.outputs.state == 'draft'
         with:
           pattern: native-*
           merge-multiple: true
           path: dist
 
-      - name: Check every package of this version is present
+      - name: Verify completeness and identity of every package
+        if: steps.release.outputs.state == 'draft'
         working-directory: dist
+        shell: bash
         run: |
           set -euo pipefail
+          fail() {
+            echo "ERROR: $*" >&2
+            exit 1
+          }
           for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin; do
-            test -s "swe-seed-${VERSION}-${target}.tar.gz"
+            f="swe-seed-${VERSION}-${target}.tar.gz"
+            test -s "$f" || fail "missing archive $f"
+            [ "$(tar -xzOf "$f" "swe-seed-${VERSION}-${target}/VERSION")" = "$VERSION" ] \
+              || fail "$f was not built from version $VERSION"
           done
-          test -s "swe-seed-${VERSION}-x86_64-pc-windows-msvc.zip"
-          test -s "swe-seed_${VERSION}_amd64.deb"
-          test -s "swe-seed_${VERSION}_arm64.deb"
+          z="swe-seed-${VERSION}-x86_64-pc-windows-msvc.zip"
+          test -s "$z" || fail "missing archive $z"
+          [ "$(unzip -p "$z" "swe-seed-${VERSION}-x86_64-pc-windows-msvc/VERSION")" = "$VERSION" ] \
+            || fail "$z was not built from version $VERSION"
+          for arch in amd64 arm64; do
+            d="swe-seed_${VERSION}_${arch}.deb"
+            test -s "$d" || fail "missing package $d"
+            [ "$(dpkg-deb --field "$d" Version)" = "$VERSION" ] \
+              || fail "$d was not built from version $VERSION"
+          done
+          test -s SHA256SUMS || fail "missing SHA256SUMS"
           sha256sum --check --strict SHA256SUMS
 
-      - name: Attach to the release
-        run: gh release upload "$TAG" dist/* --clobber
+      # Last step, so nothing is visible until every check above passed. The
+      # release is read again here, in the step that writes: the guard above
+      # ran before the packages were downloaded and verified, and only runs
+      # of this workflow are serialized with this one, not a person or another
+      # integration acting on the release in between.
+      #
+      # With --target the tag is created at exactly the commit the packages and
+      # the CI gate were verified against. GitHub does not move a tag that
+      # already exists, so one created since must name that commit or nothing
+      # is published; and the tag is read once more after publication, so the
+      # run never reports success for a release that names another commit than
+      # its packages.
+      - name: Attach the packages and publish the release (this creates the tag)
+        if: steps.release.outputs.state == 'draft'
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "ERROR: $*" >&2
+            exit 1
+          }
+          TAG_LOOKUP_ERROR="$(mktemp)"
+
+          # tag_commit <tag>: as in the step above.
+          tag_commit() {
+            local tag="$1" tag_obj tag_type tag_sha
+            if ! tag_obj="$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq '{type: .object.type, sha: .object.sha}' 2>"$TAG_LOOKUP_ERROR")"; then
+              grep -q 'HTTP 404' "$TAG_LOOKUP_ERROR" \
+                || fail "could not look up tag $tag ($(tr -d '\n' <"$TAG_LOOKUP_ERROR")); refusing to write without it"
+              return 0
+            fi
+            tag_type="$(jq -r .type <<<"$tag_obj")"
+            tag_sha="$(jq -r .sha <<<"$tag_obj")"
+            if [ "$tag_type" = "tag" ]; then
+              tag_sha="$(gh api "repos/$GH_REPO/git/tags/$tag_sha" --jq .object.sha)" \
+                || fail "could not dereference the annotated tag $tag"
+            fi
+            echo "$tag_sha"
+          }
+
+          # draft_target: the target commit of the one release named $TAG,
+          # which must still be a draft.
+          draft_target() {
+            local named count
+            named="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+              --jq '.[] | select(.tag_name == env.TAG) | "\(.draft)\t\(.target_commitish)"')" \
+              || fail "could not list the releases of $GH_REPO"
+            count="$(grep -c . <<<"$named" || true)"
+            [ "$count" = 1 ] \
+              || fail "expected exactly one release named $TAG and found $count; see docs/workflows/release-and-recovery.md"
+            [[ "$named" == true$'\t'* ]] \
+              || fail "$TAG is no longer a draft; refusing to replace the packages of a published release"
+            echo "${named#true$'\t'}"
+          }
+
+          # files_against_list: "compared", then one line for each package that is
+          # missing or not fully uploaded and each file nobody verified. Without
+          # "compared" nothing was compared, and the answer is not to be used.
+          files_against_list() {
+            # shellcheck disable=SC2016 # $have and $want are jq's
+            gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '
+              .[] | select(.tag_name == env.TAG)
+              | [.assets[] | "\(.name) (\(.state))"] as $have
+              | (env.PACKAGES | split("\n") | map(select(. != "") + " (uploaded)")) as $want
+              | "compared", (($want - $have)[] | "missing: " + .), (($have - $want)[] | "not verified: " + .)' \
+              || fail "could not list the files of $TAG"
+          }
+
+          # Nothing is written under a tag that names another commit.
+          tag_sha="$(tag_commit "$TAG")" || exit 1
+          [ -z "$tag_sha" ] || [ "$tag_sha" = "$SHA" ] \
+            || fail "tag $TAG points at $tag_sha, not at $SHA; refusing to write packages built from $SHA under it"
+
+          target="$(draft_target)" || exit 1
+          [ "$target" = "$SHA" ] \
+            || fail "the draft $TAG is for commit $target, but this run built $SHA; refusing to attach to it"
+          gh release upload "$TAG" dist/* --clobber \
+            || fail "not every package was attached to $TAG; nothing was published, see R1 in docs/workflows/release-and-recovery.md"
+
+          # Read once more right before the publication: the upload took time.
+          target="$(draft_target)" || exit 1
+          [ "$target" = "$SHA" ] \
+            || fail "the draft $TAG is for commit $target, but this run built $SHA; refusing to publish under it"
+          tag_sha="$(tag_commit "$TAG")" || exit 1
+          [ -z "$tag_sha" ] || [ "$tag_sha" = "$SHA" ] \
+            || fail "tag $TAG points at $tag_sha, not at $SHA; refusing to publish packages built from $SHA under it"
+          # The draft may have held files before this run (one recreated by
+          # hand, for example), and nobody verified those.
+          files="$(files_against_list)" || exit 1
+          [ "$files" = compared ] \
+            || fail "the draft $TAG does not hold exactly the verified packages (${files//$'\n'/; }); it stays a draft, see R6 in docs/workflows/release-and-recovery.md"
+          gh release edit "$TAG" --draft=false --target "$SHA" \
+            || fail "GitHub did not confirm the publication of $TAG: it may be public already, see R6 in docs/workflows/release-and-recovery.md"
+
+          tag_sha="$(tag_commit "$TAG")" || exit 1
+          [ "$tag_sha" = "$SHA" ] \
+            || fail "$TAG was published, but its tag points at ${tag_sha:-nothing}, not at $SHA: the release names another commit than its packages. Turn it back into a draft by hand before anyone installs it."
+          files="$(files_against_list)" || exit 1
+          [ "$files" = compared ] \
+            || fail "$TAG was published, but it does not hold exactly the verified packages (${files//$'\n'/; }): someone changed its files in the meantime. Turn it back into a draft by hand, see R6 in docs/workflows/release-and-recovery.md"
+          echo "published $TAG at $SHA with complete packages"

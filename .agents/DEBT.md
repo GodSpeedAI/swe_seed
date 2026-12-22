@@ -29,3 +29,8 @@
 - Evidence: Deleting the last row of a three-entry chain in a throwaway root, then running `swe-seed gate <id> --verify`, printed `allow: trace '<id>' routed + chain verifies` and exited 0.
 - Confidence: high
 - Closure: Record the expected entry count or chain root outside the ledger and compare on verify, or anchor the root via federation signing. Files touched: `trace_ledger.rs`, `routing_gate.rs`, possibly the trace record schema. Size M.
+
+### Pre-existing Rust compile warnings (2026-12-21)
+- Evidence: `just ci` (cargo test/build on a783e87 baseline, untouched by the release-workflow change) emits `warning: unused import: BundleFacts` and `warning: function identity is never used`.
+- Impact: log noise; masks genuinely new warnings introduced by future changes.
+- Suggested Follow-up: remove the unused import and dead function in a dedicated cleanup commit.
